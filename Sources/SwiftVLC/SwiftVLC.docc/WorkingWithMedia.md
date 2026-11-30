@@ -19,6 +19,28 @@ let media = try Media(fileDescriptor: fd)
 ``Media`` is `Sendable`, so it's safe to build on any task and hand to
 the player from the main actor.
 
+## Reading from your own byte source
+
+When libVLC's own file access is a poor fit, implement ``MediaByteStream``
+and hand libVLC the bytes yourself. A network volume that is mounted
+locally is the typical case: libVLC reads it in small blocks with the
+system's read-ahead off, so every block costs a network round trip, while
+a stream of your own can read large blocks.
+
+```swift
+let media = try Media(streamFactory: { try MyFileStream(url: url) })
+try await media.parse()
+```
+
+libVLC does not look for sidecar files such as external subtitles next to
+media it cannot locate by path; attach them with the player's subtitle API.
+
+Play stream media directly with a ``Player``. libVLC finds the factory only
+while the ``Media`` is alive, held by you or as the player's current media,
+and it gives no signal when it stops using it. ``MediaList`` and
+``MediaListPlayer`` therefore refuse stream media with
+``VLCError/invalidInput(_:)``.
+
 ## Parsing metadata
 
 Parsing reads the container to discover duration, tracks, and
@@ -170,6 +192,8 @@ It is cancellable up to the point libVLC accepts the request; see
 - ``Media/init(url:httpUserAgent:httpReferrer:)``
 - ``Media/init(path:)``
 - ``Media/init(fileDescriptor:)``
+- ``Media/init(streamFactory:isSeekable:)``
+- ``MediaByteStream``
 
 ### Parsing
 - ``Media/parse(timeout:instance:)``
