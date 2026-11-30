@@ -1,0 +1,500 @@
+# Keep auhal's HAL property listeners from outliving the audio output.
+#
+# Every device-list rebuild (at open, and from the devices and streams
+# listeners themselves) registered StreamsChangedListener again on every
+# stream of every device. Close removed it only from the streams the current
+# device list reported, so repeated registrations, streams that had changed
+# and devices that had gone kept a listener whose client data was the freed
+# audio output; the upstream source carries both TODOs. The HAL also calls
+# listeners on its own queue, and removing a listener does not wait for a
+# call already in flight. A later stream format change (a display or
+# Bluetooth route change, often with the app in the background) then crashed
+# in StreamsChangedListener on the HAL listener queue.
+#
+# Each stream is now registered once and Close removes exactly those. Every
+# listener takes a gate that Close closes first, waiting for calls in flight;
+# the gate is never freed, so a call queued before the removal finds it closed.
+# Listener restarts go through aout_RestartRequestFromCallback (0032), since
+# Close now waits for listeners while the core holds the output lock.
+--- a/modules/audio_output/apple/auhal.c
++++ b/modules/audio_output/apple/auhal.c
+@@ -66,6 +66,19 @@ vlc_module_end ()
+ 
+ #define AOUT_VAR_SPDIF_FLAG 0xf00000
+ 
++/* The client data of every HAL property listener. The HAL calls listeners on
++ * its own queue and AudioObjectRemovePropertyListener does not wait for a call
++ * already in flight, so Close drains the gate before freeing the output, and
++ * the gate itself is never freed: a call queued before the removal may still
++ * reach it afterwards and must find it closed. */
++struct auhal_listener_gate
++{
++    vlc_mutex_t      lock;
++    vlc_cond_t       idle;
++    audio_output_t  *aout;
++    unsigned         active;
++};
++
+ /*****************************************************************************
+  * aout_sys_t: private audio output method descriptor
+  *****************************************************************************
+@@ -118,6 +131,13 @@ typedef struct
+     float                       f_volume;
+ 
+     bool                        b_ignore_streams_changed_callback;
++
++    struct auhal_listener_gate *listener_gate;
++
++    /* Streams carrying a StreamsChangedListener registration, each once */
++    AudioStreamID              *listened_streams;
++    size_t                      listened_stream_count;
++    vlc_mutex_t                 listened_streams_lock;
+ } aout_sys_t;
+ 
+ #pragma mark -
+@@ -280,6 +300,45 @@ AoUpdateListener(audio_output_t *p_aout, bool add, AudioObjectID id,
+                   &(AudioObjectPropertyAddress) { (a1), (a2), 0}, \
+                   (listener), (data))
+ 
++static audio_output_t *
++ListenerBegin(void *client_data)
++{
++    struct auhal_listener_gate *gate = client_data;
++    if (gate == NULL)
++        return NULL;
++
++    vlc_mutex_lock(&gate->lock);
++    audio_output_t *p_aout = gate->aout;
++    if (p_aout != NULL)
++        gate->active++;
++    vlc_mutex_unlock(&gate->lock);
++    return p_aout;
++}
++
++static void
++ListenerEnd(void *client_data)
++{
++    struct auhal_listener_gate *gate = client_data;
++
++    vlc_mutex_lock(&gate->lock);
++    assert(gate->active > 0);
++    if (--gate->active == 0)
++        vlc_cond_signal(&gate->idle);
++    vlc_mutex_unlock(&gate->lock);
++}
++
++/* Must not be called with a lock a listener takes held: it waits for the
++ * listener calls in flight to return. */
++static void
++ListenerGateClose(struct auhal_listener_gate *gate)
++{
++    vlc_mutex_lock(&gate->lock);
++    gate->aout = NULL;
++    while (gate->active > 0)
++        vlc_cond_wait(&gate->idle, &gate->lock);
++    vlc_mutex_unlock(&gate->lock);
++}
++
+ #pragma mark -
+ #pragma mark Stream / Hardware Listeners
+ 
+@@ -304,9 +363,10 @@ StreamsChangedListener(AudioObjectID, UInt32,
+                        const AudioObjectPropertyAddress [], void *);
+ 
+ static int
+-ManageAudioStreamsCallback(audio_output_t *p_aout, AudioDeviceID i_dev_id,
+-                           bool b_register)
++RegisterStreamsListeners(audio_output_t *p_aout, AudioDeviceID i_dev_id)
+ {
++    aout_sys_t *p_sys = p_aout->sys;
++
+     /* Retrieve all the output streams */
+     size_t i_streams;
+     AudioStreamID *p_streams;
+@@ -316,18 +376,56 @@ ManageAudioStreamsCallback(audio_output_t *p_aout, AudioDeviceID i_dev_id,
+     if (ret != VLC_SUCCESS)
+         return ret;
+ 
++    vlc_mutex_lock(&p_sys->listened_streams_lock);
+     for (size_t i = 0; i < i_streams; i++)
+     {
++        bool b_listened = false;
++        for (size_t j = 0; j < p_sys->listened_stream_count; j++)
++            if (p_sys->listened_streams[j] == p_streams[i])
++            {
++                b_listened = true;
++                break;
++            }
++        if (b_listened)
++            continue;
++
++        AudioStreamID *p_listened =
++            realloc(p_sys->listened_streams,
++                    (p_sys->listened_stream_count + 1) * sizeof (*p_listened));
++        if (unlikely(p_listened == NULL))
++            break;
++        p_sys->listened_streams = p_listened;
++
+         /* get notified when physical formats change */
+-        AO_UPDATELISTENER(p_streams[i], b_register, StreamsChangedListener,
+-                          p_aout, kAudioStreamPropertyAvailablePhysicalFormats,
+-                          kAudioObjectPropertyScopeGlobal);
++        if (AO_UPDATELISTENER(p_streams[i], true, StreamsChangedListener,
++                              p_sys->listener_gate,
++                              kAudioStreamPropertyAvailablePhysicalFormats,
++                              kAudioObjectPropertyScopeGlobal) == VLC_SUCCESS)
++            p_listened[p_sys->listened_stream_count++] = p_streams[i];
+     }
++    vlc_mutex_unlock(&p_sys->listened_streams_lock);
+ 
+     free(p_streams);
+     return VLC_SUCCESS;
+ }
+ 
++static void
++UnregisterStreamsListeners(audio_output_t *p_aout)
++{
++    aout_sys_t *p_sys = p_aout->sys;
++
++    vlc_mutex_lock(&p_sys->listened_streams_lock);
++    for (size_t i = 0; i < p_sys->listened_stream_count; i++)
++        AO_UPDATELISTENER(p_sys->listened_streams[i], false,
++                          StreamsChangedListener, p_sys->listener_gate,
++                          kAudioStreamPropertyAvailablePhysicalFormats,
++                          kAudioObjectPropertyScopeGlobal);
++    free(p_sys->listened_streams);
++    p_sys->listened_streams = NULL;
++    p_sys->listened_stream_count = 0;
++    vlc_mutex_unlock(&p_sys->listened_streams_lock);
++}
++
+ /*
+  * AudioStreamSupportsDigital: Checks if audio stream is compatible with raw
+  * bitstreams
+@@ -524,8 +622,7 @@ RebuildDeviceList(audio_output_t * p_aout, UInt32 *p_id_exists)
+         CFArrayAppendValue(currentListOfDevices, deviceNumber);
+         CFRelease(deviceNumber);
+ 
+-        // TODO: only register once for each device
+-        ManageAudioStreamsCallback(p_aout, i_id, true);
++        RegisterStreamsListeners(p_aout, i_id);
+ 
+         if (AudioDeviceSupportsDigital(p_aout, i_id))
+         {
+@@ -597,39 +694,50 @@ RebuildDeviceList(audio_output_t * p_aout, UInt32 *p_id_exists)
+  * Callback when current device is not alive anymore
+  */
+ static OSStatus
+-DeviceAliveListener(AudioObjectID inObjectID,  UInt32 inNumberAddresses,
+-                    const AudioObjectPropertyAddress inAddresses[],
+-                    void *inClientData)
++DeviceAliveHandler(AudioObjectID inObjectID, UInt32 inNumberAddresses,
++                   const AudioObjectPropertyAddress inAddresses[],
++                   void *inClientData)
+ {
+     VLC_UNUSED(inObjectID);
+     VLC_UNUSED(inNumberAddresses);
+     VLC_UNUSED(inAddresses);
+ 
+-    audio_output_t *p_aout = (audio_output_t *)inClientData;
+-    if (!p_aout)
+-        return -1;
++    audio_output_t *p_aout = inClientData;
+ 
+     msg_Warn(p_aout, "audio device died, resetting aout");
+-    aout_RestartRequest(p_aout, false);
++    aout_RestartRequestFromCallback(p_aout, false);
+ 
+     return noErr;
+ }
+ 
++static OSStatus
++DeviceAliveListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
++                    const AudioObjectPropertyAddress inAddresses[],
++                    void *inClientData)
++{
++    audio_output_t *p_aout = ListenerBegin(inClientData);
++    if (p_aout == NULL)
++        return noErr;
++
++    OSStatus status = DeviceAliveHandler(inObjectID, inNumberAddresses,
++                                         inAddresses, p_aout);
++    ListenerEnd(inClientData);
++    return status;
++}
++
+ /*
+  * Callback when default audio device changed
+  */
+ static OSStatus
+-DefaultDeviceChangedListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+-                             const AudioObjectPropertyAddress inAddresses[],
+-                             void *inClientData)
++DefaultDeviceChangedHandler(AudioObjectID inObjectID, UInt32 inNumberAddresses,
++                            const AudioObjectPropertyAddress inAddresses[],
++                            void *inClientData)
+ {
+     VLC_UNUSED(inObjectID);
+     VLC_UNUSED(inNumberAddresses);
+     VLC_UNUSED(inAddresses);
+ 
+-    audio_output_t *p_aout = (audio_output_t *)inClientData;
+-    if (!p_aout)
+-        return -1;
++    audio_output_t *p_aout = inClientData;
+ 
+     aout_sys_t *p_sys = p_aout->sys;
+ 
+@@ -659,27 +767,40 @@ DefaultDeviceChangedListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+     if (defaultDeviceID != p_sys->i_selected_dev)
+     {
+         msg_Dbg(p_aout, "default device actually changed, resetting aout");
+-        aout_RestartRequest(p_aout, true);
++        aout_RestartRequestFromCallback(p_aout, true);
+     }
+     vlc_mutex_unlock(&p_sys->selected_device_lock);
+ 
+     return noErr;
+ }
+ 
++static OSStatus
++DefaultDeviceChangedListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
++                             const AudioObjectPropertyAddress inAddresses[],
++                             void *inClientData)
++{
++    audio_output_t *p_aout = ListenerBegin(inClientData);
++    if (p_aout == NULL)
++        return noErr;
++
++    OSStatus status = DefaultDeviceChangedHandler(inObjectID, inNumberAddresses,
++                                                  inAddresses, p_aout);
++    ListenerEnd(inClientData);
++    return status;
++}
++
+ /*
+  * Callback when physical formats for device change
+  */
+ static OSStatus
+-StreamsChangedListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+-                       const AudioObjectPropertyAddress inAddresses[],
+-                       void *inClientData)
++StreamsChangedHandler(AudioObjectID inObjectID, UInt32 inNumberAddresses,
++                      const AudioObjectPropertyAddress inAddresses[],
++                      void *inClientData)
+ {
+     VLC_UNUSED(inNumberAddresses);
+     VLC_UNUSED(inAddresses);
+ 
+-    audio_output_t *p_aout = (audio_output_t *)inClientData;
+-    if (!p_aout)
+-        return -1;
++    audio_output_t *p_aout = inClientData;
+ 
+     aout_sys_t *p_sys = p_aout->sys;
+     if(unlikely(p_sys->b_ignore_streams_changed_callback == true))
+@@ -717,7 +838,7 @@ StreamsChangedListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+         if (p_streams[i] == inObjectID)
+         {
+             msg_Dbg(p_aout, "Restart aout as this affects current device");
+-            aout_RestartRequest(p_aout, true);
++            aout_RestartRequestFromCallback(p_aout, true);
+             break;
+         }
+     }
+@@ -726,21 +847,34 @@ StreamsChangedListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+     return noErr;
+ }
+ 
++static OSStatus
++StreamsChangedListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
++                       const AudioObjectPropertyAddress inAddresses[],
++                       void *inClientData)
++{
++    audio_output_t *p_aout = ListenerBegin(inClientData);
++    if (p_aout == NULL)
++        return noErr;
++
++    OSStatus status = StreamsChangedHandler(inObjectID, inNumberAddresses,
++                                            inAddresses, p_aout);
++    ListenerEnd(inClientData);
++    return status;
++}
++
+ /*
+  * Callback when device list changed
+  */
+ static OSStatus
+-DevicesListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+-                const AudioObjectPropertyAddress inAddresses[],
+-                void *inClientData)
++DevicesHandler(AudioObjectID inObjectID, UInt32 inNumberAddresses,
++               const AudioObjectPropertyAddress inAddresses[],
++               void *inClientData)
+ {
+     VLC_UNUSED(inObjectID);
+     VLC_UNUSED(inNumberAddresses);
+     VLC_UNUSED(inAddresses);
+ 
+-    audio_output_t *p_aout = (audio_output_t *)inClientData;
+-    if (!p_aout)
+-        return -1;
++    audio_output_t *p_aout = inClientData;
+     aout_sys_t *p_sys = p_aout->sys;
+ 
+     msg_Dbg(p_aout, "audio device configuration changed, resetting cache");
+@@ -753,7 +887,7 @@ DevicesListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+                        &p_sys->i_selected_dev);
+     CFRange range = CFRangeMake(0, CFArrayGetCount(p_sys->device_list));
+     if (!CFArrayContainsValue(p_sys->device_list, range, selectedDevice))
+-        aout_RestartRequest(p_aout, true);
++        aout_RestartRequestFromCallback(p_aout, true);
+     CFRelease(selectedDevice);
+     vlc_mutex_unlock(&p_sys->device_list_lock);
+     vlc_mutex_unlock(&p_sys->selected_device_lock);
+@@ -761,6 +895,21 @@ DevicesListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
+     return noErr;
+ }
+ 
++static OSStatus
++DevicesListener(AudioObjectID inObjectID, UInt32 inNumberAddresses,
++                const AudioObjectPropertyAddress inAddresses[],
++                void *inClientData)
++{
++    audio_output_t *p_aout = ListenerBegin(inClientData);
++    if (p_aout == NULL)
++        return noErr;
++
++    OSStatus status = DevicesHandler(inObjectID, inNumberAddresses,
++                                     inAddresses, p_aout);
++    ListenerEnd(inClientData);
++    return status;
++}
++
+ /*
+  * StreamListener: check whether the device's physical format change is complete
+  */
+@@ -1471,7 +1620,8 @@ Stop(audio_output_t *p_aout)
+     }
+ 
+     /* remove audio device alive callback */
+-    AO_UPDATELISTENER(p_sys->i_selected_dev, false, DeviceAliveListener, p_aout,
++    AO_UPDATELISTENER(p_sys->i_selected_dev, false, DeviceAliveListener,
++                      p_sys->listener_gate,
+                       kAudioDevicePropertyDeviceIsAlive,
+                       kAudioObjectPropertyScopeGlobal);
+ }
+@@ -1622,7 +1772,8 @@ Start(audio_output_t *p_aout, audio_sample_format_t *restrict fmt)
+     vlc_mutex_unlock(&p_sys->selected_device_lock);
+ 
+     /* add a callback to see if the device dies later on */
+-    AO_UPDATELISTENER(p_sys->i_selected_dev, true, DeviceAliveListener, p_aout,
++    AO_UPDATELISTENER(p_sys->i_selected_dev, true, DeviceAliveListener,
++                      p_sys->listener_gate,
+                       kAudioDevicePropertyDeviceIsAlive,
+                       kAudioObjectPropertyScopeGlobal);
+ 
+@@ -1648,7 +1799,8 @@ Start(audio_output_t *p_aout, audio_sample_format_t *restrict fmt)
+     }
+ 
+     msg_Err(p_aout, "opening auhal output failed");
+-    AO_UPDATELISTENER(p_sys->i_selected_dev, false, DeviceAliveListener, p_aout,
++    AO_UPDATELISTENER(p_sys->i_selected_dev, false, DeviceAliveListener,
++                      p_sys->listener_gate,
+                       kAudioDevicePropertyDeviceIsAlive,
+                       kAudioObjectPropertyScopeGlobal);
+     return VLC_EGENERIC;
+@@ -1659,46 +1811,23 @@ static void Close(vlc_object_t *obj)
+     audio_output_t *p_aout = (audio_output_t *)obj;
+     aout_sys_t *p_sys = p_aout->sys;
+ 
++    /* Closed first, so that no listener call can register a stream listener
++     * again behind the removals below. */
++    ListenerGateClose(p_sys->listener_gate);
++
+     /* remove audio devices callback */
+-    AO_UPDATELISTENER(kAudioObjectSystemObject, false, DevicesListener, p_aout,
++    AO_UPDATELISTENER(kAudioObjectSystemObject, false, DevicesListener,
++                      p_sys->listener_gate,
+                       kAudioHardwarePropertyDevices,
+                       kAudioObjectPropertyScopeGlobal);
+ 
+     /* remove listener to be notified about changes in default audio device */
+     AO_UPDATELISTENER(kAudioObjectSystemObject, false,
+-                      DefaultDeviceChangedListener, p_aout,
++                      DefaultDeviceChangedListener, p_sys->listener_gate,
+                       kAudioHardwarePropertyDefaultOutputDevice,
+                       kAudioObjectPropertyScopeGlobal);
+ 
+-    /*
+-     * StreamsChangedListener can rebuild the device list and thus held the
+-     * device_list_lock.  To avoid a possible deadlock, an array copy is
+-     * created here.  In rare cases, this can lead to missing
+-     * StreamsChangedListener callback deregistration (TODO).
+-     */
+-    vlc_mutex_lock(&p_sys->device_list_lock);
+-    CFArrayRef device_list_cpy = CFArrayCreateCopy(NULL, p_sys->device_list);
+-    vlc_mutex_unlock(&p_sys->device_list_lock);
+-
+-    /* remove streams callbacks */
+-    CFIndex count = CFArrayGetCount(device_list_cpy);
+-    if (count > 0)
+-    {
+-        for (CFIndex x = 0; x < count; x++)
+-        {
+-            AudioDeviceID deviceId = 0;
+-            CFNumberRef cfn_device_id =
+-                CFArrayGetValueAtIndex(device_list_cpy, x);
+-            if (!cfn_device_id)
+-                continue;
+-
+-            CFNumberGetValue(cfn_device_id, kCFNumberSInt32Type, &deviceId);
+-            if (!(deviceId & AOUT_VAR_SPDIF_FLAG))
+-                ManageAudioStreamsCallback(p_aout, deviceId, false);
+-        }
+-    }
+-
+-    CFRelease(device_list_cpy);
++    UnregisterStreamsListeners(p_aout);
+     CFRelease(p_sys->device_list);
+ 
+     char *psz_device = aout_DeviceGet(p_aout);
+@@ -1722,8 +1851,21 @@ static int Open(vlc_object_t *obj)
+         return VLC_EGENERIC;
+     }
+ 
++    struct auhal_listener_gate *gate = malloc(sizeof (*gate));
++    if (unlikely(gate == NULL))
++    {
++        free(p_sys);
++        return VLC_ENOMEM;
++    }
++    vlc_mutex_init(&gate->lock);
++    vlc_cond_init(&gate->idle);
++    gate->aout = p_aout;
++    gate->active = 0;
++    p_sys->listener_gate = gate;
++
+     vlc_mutex_init(&p_sys->device_list_lock);
+     vlc_mutex_init(&p_sys->selected_device_lock);
++    vlc_mutex_init(&p_sys->listened_streams_lock);
+     p_sys->b_digital = false;
+     p_sys->au_unit = NULL;
+     p_sys->b_ignore_streams_changed_callback = false;
+@@ -1752,13 +1894,14 @@ static int Open(vlc_object_t *obj)
+ 
+     /* Attach a listener so that we are notified of a change in the device
+      * setup */
+-    AO_UPDATELISTENER(kAudioObjectSystemObject, true, DevicesListener, p_aout,
++    AO_UPDATELISTENER(kAudioObjectSystemObject, true, DevicesListener,
++                      p_sys->listener_gate,
+                       kAudioHardwarePropertyDevices,
+                       kAudioObjectPropertyScopeGlobal);
+ 
+     /* Attach a listener to be notified about changes in default audio device */
+     AO_UPDATELISTENER(kAudioObjectSystemObject, true,
+-                      DefaultDeviceChangedListener, p_aout,
++                      DefaultDeviceChangedListener, p_sys->listener_gate,
+                       kAudioHardwarePropertyDefaultOutputDevice,
+                       kAudioObjectPropertyScopeGlobal);
+ 

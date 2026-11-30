@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the playback-reliability patches 0055-0071 in a patched VLC tree.
+"""Check the playback-reliability patches 0055-0073 in a patched VLC tree.
 
 Each guard is one connected code fragment and is mutation-checked, so a patch
 that is dropped, reverted or only partly applied cannot pass silently.
@@ -77,6 +77,26 @@ CHECKS = (
      r'if \(restarting && restart_paused\)\s*\{\s*sys->pause\.is_on = true;'),
     ('modules/video_output/apple/VLCSampleBufferDisplay.m', '0071 each prepare drains an autorelease pool',
      r'const vlc_render_subpicture \*subpicture, vlc_tick_t date\)\s*\{\s*@autoreleasepool \{\s*PrepareDisplay\(vd\);'),
+    ('modules/audio_output/apple/auhal.c', '0072 close drains the listener gate first',
+     r'static void Close\(vlc_object_t \*obj\)\s*\{\s*audio_output_t \*p_aout = \(audio_output_t \*\)obj;\s*'
+     r'aout_sys_t \*p_sys = p_aout->sys;\s*ListenerGateClose\(p_sys->listener_gate\);'),
+    ('modules/audio_output/apple/auhal.c', '0072 the gate waits for listener calls in flight',
+     r'gate->aout = NULL;\s*while \(gate->active > 0\)\s*vlc_cond_wait\(&gate->idle, &gate->lock\);'),
+    ('modules/audio_output/apple/auhal.c', '0072 a stream is registered once',
+     r'if \(b_listened\)\s*continue;'),
+    ('modules/audio_output/apple/auhal.c', '0072 the streams listener enters through the gate',
+     r'audio_output_t \*p_aout = ListenerBegin\(inClientData\);\s*if \(p_aout == NULL\)\s*return noErr;\s*'
+     r'OSStatus status = StreamsChangedHandler\('),
+    ('modules/audio_output/apple/auhal.c', '0072 close removes the registered streams',
+     r'UnregisterStreamsListeners\(p_aout\);\s*CFRelease\(p_sys->device_list\);'),
+    ('modules/codec/avcodec/audio.c', '0073 extraction is rebuilt for each layout',
+     r'p_sys->b_extract = false;\s*p_sys->i_extraction_src_channels = 0;\s*uint32_t \*pi_order_src = NULL;'),
+    ('modules/codec/avcodec/audio.c', '0073 a short frame is dropped',
+     r'if\( i_src_channels <= 0 \|\| i_frame_channels < i_src_channels \)\s*\{[^}]*av_frame_free\( &frame \);\s*return NULL;'),
+    ('modules/codec/avcodec/audio.c', '0073 extraction reads every source channel',
+     r'aout_ChannelExtract\( p_buffer->p_buffer,\s*p_dec->fmt_out\.audio\.i_channels,\s*p_block->p_buffer, i_block_channels,'),
+    ('modules/audio_filter/channel_mixer/trivial.c', '0073 a short block is dropped before extraction',
+     r'if\( p_in_buf->i_buffer < i_in_size \)\s*\{[^}]*block_Release\( p_in_buf \);\s*return NULL;'),
 )
 
 
