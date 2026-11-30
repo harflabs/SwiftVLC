@@ -2085,6 +2085,8 @@ expected_manifest_tail = [
     "fae00091141c13451e358279ebc997f9085533fbbfed6bde515ef25dba8e123a  0069-vout-restart-keeps-output-state.patch",
     "6305ca8b33b15b8491acc8ea38d55c0453495f2cd8f2280eb7dbeb192df3ea50  0070-adaptive-subtitle-discontinuity-reference.patch",
     "3389ded8ce79c36f3862b04da2df9ba3896f1ad8228f1fbe1bbb980a23fbb1e4  0071-samplebuffer-display-autorelease-pool.patch",
+    "83b9ee2f194ea8c0cd68afb4e68626fcdf7ff50ab5095f95ec5854c5186ca0fe  0072-auhal-listener-lifetime.patch",
+    "cc9884ebc2a273a423e4bda0b0abe4d4bd99a5cf272f600ff64ed79be8eeba90  0073-audio-channel-extract-bounds.patch",
 ]
 if manifest_lines[-len(expected_manifest_tail):] != expected_manifest_tail:
     sys.exit(
@@ -2092,7 +2094,7 @@ if manifest_lines[-len(expected_manifest_tail):] != expected_manifest_tail:
         "output identity 0041, adaptive ES recycling 0042, then text-subtitle "
         "callback 0043, deferred-resume correction 0044, playlist policy 0045, "
         "failure recovery 0046, LGPL2 live555 0047/0048, paused-seek clock 0049, seek video output 0050, subtitle demand 0051, H264 recovery 0052, clock origin 0053, resume ordering 0054, "
-        "then playback reliability 0055 through 0071: "
+        "then playback reliability 0055 through 0071, audio output 0072/0073: "
         f"got {manifest_lines[-len(expected_manifest_tail):]}"
     )
 

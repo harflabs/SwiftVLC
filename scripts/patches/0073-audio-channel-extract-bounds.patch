@@ -1,0 +1,198 @@
+# Bound the channel extraction of decoded audio to the channels it has.
+#
+# The avcodec decoder interleaved only as many planes as it outputs and told
+# aout_ChannelExtract that the source had that many channels, while the
+# extraction indexes every source channel; whenever channels are dropped it
+# read past the end of the block. A layout change to one without a channel
+# mask left the previous layout's extraction in place, and a mask that does
+# not describe every channel still built an extraction whose positions are not
+# the frame's. A frame with fewer channels than the output format, and a block
+# reaching the trivial channel mixer before the filter chain followed a
+# decoder format change, were read past their end too. Live TV switching
+# between 5.1 and stereo crashed in aout_ChannelExtract from both callers.
+#
+# Extraction is now rebuilt from scratch for each layout, only for a mask that
+# covers every channel, and reads every source channel with its real stride;
+# frames and blocks with fewer channels than they must carry are dropped.
+# Includes upstream d8f3c77caa (heap-allocated source order, for layouts of
+# more than AOUT_CHAN_MAX channels) and 0b7ccd1f (no stale extraction when
+# that allocation fails).
+--- a/modules/audio_filter/channel_mixer/trivial.c
++++ b/modules/audio_filter/channel_mixer/trivial.c
+@@ -131,6 +131,20 @@ static block_t *Equals( filter_t *p_filter, block_t *p_buf )
+ 
+ static block_t *Extract( filter_t *p_filter, block_t *p_in_buf )
+ {
++    /* A block with fewer channels than the input format, sent before the
++     * filter chain followed a decoder format change, would be read past its
++     * end. */
++    size_t i_in_size = p_in_buf->i_nb_samples
++                     * p_filter->fmt_in.audio.i_bitspersample
++                     * p_filter->fmt_in.audio.i_channels / 8;
++    if( p_in_buf->i_buffer < i_in_size )
++    {
++        msg_Warn( p_filter, "dropping a block of %zu bytes, %zu expected",
++                  p_in_buf->i_buffer, i_in_size );
++        block_Release( p_in_buf );
++        return NULL;
++    }
++
+     size_t i_out_channels = aout_FormatNbChannels( &p_filter->fmt_out.audio );
+     size_t i_out_size = p_in_buf->i_nb_samples
+                       * p_filter->fmt_out.audio.i_bitspersample
+--- a/modules/codec/avcodec/audio.c
++++ b/modules/codec/avcodec/audio.c
+@@ -66,6 +66,8 @@ typedef struct
+     bool    b_extract;
+     bool    discontinuity;
+     int     pi_extraction[AOUT_CHAN_MAX];
++    /* Channels in each decoded frame that pi_extraction indexes */
++    int     i_extraction_src_channels;
+     int     i_previous_channels;
+     uint64_t i_previous_layout;
+ } decoder_sys_t;
+@@ -255,6 +257,7 @@ int InitAudioDec( vlc_object_t *obj )
+ 
+     p_sys->i_reject_count = 0;
+     p_sys->b_extract = false;
++    p_sys->i_extraction_src_channels = 0;
+     p_sys->i_previous_channels = 0;
+     p_sys->i_previous_layout = 0;
+     p_sys->discontinuity = false;
+@@ -517,30 +520,59 @@ static int DecodeAudio( decoder_t *p_dec, block_t *p_block )
+     return i_ret;
+ }
+ 
++static int FrameChannels( const AVCodecContext *ctx, const AVFrame *frame )
++{
++#if LIBAVUTIL_VERSION_CHECK(57, 24, 100)
++    VLC_UNUSED( ctx );
++    return frame->ch_layout.nb_channels;
++#else
++    VLC_UNUSED( frame );
++    return ctx->channels;
++#endif
++}
++
+ static block_t * ConvertAVFrame( decoder_t *p_dec, AVFrame *frame )
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+     AVCodecContext *ctx = p_sys->p_context;
+     block_t *p_block;
+ 
++    /* The channels read from the frame: every source channel that
++     * pi_extraction indexes, or the output channels as they are. A frame with
++     * fewer would be read past its end. */
++    const int i_src_channels = p_sys->b_extract
++                             ? p_sys->i_extraction_src_channels
++                             : (int)p_dec->fmt_out.audio.i_channels;
++    const int i_frame_channels = FrameChannels( ctx, frame );
++    if( i_src_channels <= 0 || i_frame_channels < i_src_channels )
++    {
++        msg_Warn( p_dec, "dropping a frame of %d channels for an output of %d",
++                  i_frame_channels, i_src_channels );
++        av_frame_free( &frame );
++        return NULL;
++    }
++
++    int i_block_channels;
+     /* Interleave audio if required */
+     if( av_sample_fmt_is_planar( ctx->sample_fmt ) )
+     {
+-        p_block = block_Alloc(frame->linesize[0] * p_dec->fmt_out.audio.i_channels );
++        i_block_channels = i_src_channels;
++        p_block = block_Alloc(frame->linesize[0] * i_src_channels );
+         if ( likely(p_block) )
+         {
+-            const void *planes[p_dec->fmt_out.audio.i_channels];
+-            for (int i = 0; i < p_dec->fmt_out.audio.i_channels; i++)
++            const void *planes[i_src_channels];
++            for (int i = 0; i < i_src_channels; i++)
+                 planes[i] = frame->extended_data[i];
+ 
+             aout_Interleave(p_block->p_buffer, planes, frame->nb_samples,
+-                            p_dec->fmt_out.audio.i_channels, p_dec->fmt_out.audio.i_format);
++                            i_src_channels, p_dec->fmt_out.audio.i_format);
+             p_block->i_nb_samples = frame->nb_samples;
+         }
+         av_frame_free(&frame);
+     }
+     else
+     {
++        i_block_channels = i_frame_channels;
+         p_block = vlc_av_frame_Wrap(frame);
+         frame = NULL;
+     }
+@@ -553,7 +585,7 @@ static block_t * ConvertAVFrame( decoder_t *p_dec, AVFrame *frame )
+         {
+             aout_ChannelExtract( p_buffer->p_buffer,
+                                  p_dec->fmt_out.audio.i_channels,
+-                                 p_block->p_buffer, p_dec->fmt_out.audio.i_channels,
++                                 p_block->p_buffer, i_block_channels,
+                                  p_block->i_nb_samples, p_sys->pi_extraction,
+                                  p_dec->fmt_out.audio.i_bitspersample );
+             p_buffer->i_nb_samples = p_block->i_nb_samples;
+@@ -643,8 +675,6 @@ static void SetupOutputFormat( decoder_t *p_dec, bool b_trust )
+     }
+ #endif
+ 
+-    uint32_t pi_order_src[AOUT_CHAN_MAX] = { 0 };
+-
+     int i_channels_src = 0;
+ #if API_CHANNEL_LAYOUT_STRUCT
+     uint64_t channel_layout_mask = p_sys->p_context->ch_layout.u.mask;
+@@ -656,7 +686,14 @@ static void SetupOutputFormat( decoder_t *p_dec, bool b_trust )
+     int channel_count = p_sys->p_context->channels;
+ #endif
+ 
++    p_sys->b_extract = false;
++    p_sys->i_extraction_src_channels = 0;
++
++    uint32_t *pi_order_src = NULL;
+     if( channel_layout_mask )
++        pi_order_src = calloc( channel_count, sizeof (*pi_order_src) );
++
++    if( pi_order_src != NULL )
+     {
+         for( unsigned i = 0; pi_channels_map[i][0]
+          && i_channels_src < channel_count; i++ )
+@@ -665,9 +702,19 @@ static void SetupOutputFormat( decoder_t *p_dec, bool b_trust )
+                 pi_order_src[i_channels_src++] = pi_channels_map[i][1];
+         }
+ 
+-        if( i_channels_src != channel_count && b_trust )
+-            msg_Err( p_dec, "Channel layout not understood" );
++        if( i_channels_src != channel_count )
++        {
++            /* The positions in pi_order_src would not be the positions of
++             * the channels in the frames. */
++            if( b_trust )
++                msg_Err( p_dec, "Channel layout not understood" );
++            free( pi_order_src );
++            pi_order_src = NULL;
++        }
++    }
+ 
++    if( pi_order_src != NULL )
++    {
+         /* Detect special dual mono case */
+         if( i_channels_src == 2 && pi_order_src[0] == AOUT_CHAN_CENTER
+          && pi_order_src[1] == AOUT_CHAN_CENTER )
+@@ -691,11 +738,16 @@ static void SetupOutputFormat( decoder_t *p_dec, bool b_trust )
+             && i_channels_src == 4)
+             p_sys->b_extract = false;
+ 
++        if( p_sys->b_extract )
++            p_sys->i_extraction_src_channels = i_channels_src;
++
+         p_dec->fmt_out.audio.i_physical_channels = i_layout_dst;
++        free( pi_order_src );
+     }
+     else
+     {
+-        msg_Warn( p_dec, "no channel layout found");
++        if( !channel_layout_mask )
++            msg_Warn( p_dec, "no channel layout found");
+         p_dec->fmt_out.audio.i_physical_channels = 0;
+         p_dec->fmt_out.audio.i_channels = channel_count;
+     }
