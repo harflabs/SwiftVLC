@@ -191,13 +191,13 @@ jobs:
           tool_dir="$RUNNER_TEMP/swift-style-tools"
           mkdir -p "$tool_dir/bin"
 
-          curl --fail --location --retry 3 --silent --show-error \
+          curl --fail --location --retry 3 --retry-all-errors --silent --show-error \
             "https://github.com/realm/SwiftLint/releases/download/$SWIFTLINT_VERSION/portable_swiftlint.zip" \
             --output "$tool_dir/swiftlint.zip"
           printf '%s  %s\n' "$SWIFTLINT_SHA256" "$tool_dir/swiftlint.zip" \
             | shasum -a 256 --check
 
-          curl --fail --location --retry 3 --silent --show-error \
+          curl --fail --location --retry 3 --retry-all-errors --silent --show-error \
             "https://github.com/nicklockwood/SwiftFormat/releases/download/$SWIFTFORMAT_VERSION/swiftformat.zip" \
             --output "$tool_dir/swiftformat.zip"
           printf '%s  %s\n' "$SWIFTFORMAT_SHA256" "$tool_dir/swiftformat.zip" \
