@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the playback-reliability patches 0055-0073 in a patched VLC tree.
+"""Check the playback-reliability patches 0055-0075 in a patched VLC tree.
 
 Each guard is one connected code fragment and is mutation-checked, so a patch
 that is dropped, reverted or only partly applied cannot pass silently.
@@ -97,6 +97,13 @@ CHECKS = (
      r'aout_ChannelExtract\( p_buffer->p_buffer,\s*p_dec->fmt_out\.audio\.i_channels,\s*p_block->p_buffer, i_block_channels,'),
     ('modules/audio_filter/channel_mixer/trivial.c', '0073 a short block is dropped before extraction',
      r'if\( p_in_buf->i_buffer < i_in_size \)\s*\{[^}]*block_Release\( p_in_buf \);\s*return NULL;'),
+    ('modules/demux/mkv/matroska_segment_parse.cpp', '0074 a display aspect ratio becomes its sample aspect ratio',
+     r'case 3:\s*vlc_ureduce\( &tk->fmt\.video\.i_sar_den, &tk->fmt\.video\.i_sar_num,\s*'
+     r'i_display_height \* tk->fmt\.video\.i_visible_width,'),
+    ('extras/package/apple/build.conf', '0075 zvbi is not built as a contrib',
+     r'--disable-iconv\s*--disable-zvbi\s*--disable-kate'),
+    ('extras/package/apple/build.conf', '0075 configure neither detects zvbi nor drops telx',
+     r'--disable-mad\s*--disable-zvbi\s*--enable-telx\s*\)'),
 )
 
 

@@ -10,6 +10,10 @@ position: pausing must not move the playback time back to it (patch 0066).
 number of square pixels has exactly that display aspect ratio, so the extended
 vmem output must accept the nearest pixel (patch 0067).
 
+`anamorphic-dar.mkv` is 64x48 Matroska with a 3:2 sample aspect ratio. FFmpeg
+stores its display size as the aspect ratio 2:1 (DisplayUnit 3), which the
+demuxer must turn back into 3:2, not 2:3 (patch 0074).
+
 `resolution-switch.ts` is one video-only MPEG-TS program that changes from
 160x90 to 320x180 after 2 s. The decoder keeps its video output and restarts
 the display in place, which must keep the playback rate (patch 0069).

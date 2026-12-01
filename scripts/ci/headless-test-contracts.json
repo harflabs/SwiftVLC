@@ -107,6 +107,12 @@
       "reason": "requires native patch 0067; mandatory in the native job."
     },
     {
+      "classname": "SwiftVLCTests.Integration.MatroskaAspectRatioTests",
+      "name": "`a display aspect ratio becomes the sample aspect ratio it describes`()",
+      "skip_reason": "Requires the rebuilt release XCFramework",
+      "reason": "requires native patch 0074; mandatory in the native job."
+    },
+    {
       "classname": "SwiftVLCTests.Integration.TerminalOutcomePlaybackTests",
       "name": "`a failed side stream leaves playback and its natural end intact`()",
       "skip_reason": "Requires the rebuilt native playback outcome contract",

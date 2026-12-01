@@ -1,0 +1,35 @@
+# Build the Apple engine without libzvbi, and decode teletext with telx.
+#
+# The Apple contrib configuration enabled zvbi 0.2.35 for the teletext and
+# DVB VBI subtitle decoder. Three of the files that libzvbi compiles are not
+# LGPL: src/packet-830.c and src/pdc.c are GPL version 2 only, and
+# src/exp-vtx.c is GPL version 2 or later. They were linked into
+# libvlc.xcframework, which is distributed as LGPL 2.1 and embedded in App
+# Store apps. Reported as harflabs/SwiftVLC#267.
+#
+# zvbi is neither built as a contrib nor detected by configure. VLC's own
+# telx decoder (modules/codec/telx.c, LGPL 2.1), which configure already
+# selects when zvbi is absent, is requested explicitly so teletext subtitles
+# keep decoding. telx renders subtitle pages as text; it has no page cache,
+# so interactive page selection, the colour keys and transparency, which
+# only zvbi implements, have no effect.
+--- a/extras/package/apple/build.conf
++++ b/extras/package/apple/build.conf
+@@ -36,7 +36,7 @@ export VLC_CONTRIB_OPTIONS_BASE=(
+     --disable-sdl
+     --disable-SDL_image
+     --disable-iconv
+-    --enable-zvbi
++    --disable-zvbi
+     --disable-kate
+     --disable-caca
+     --disable-gettext
+@@ -161,6 +161,8 @@ export VLC_CONFIG_OPTIONS_BASE=(
+     --disable-sparkle
+     --disable-addonmanagermodules
+     --disable-mad
++    --disable-zvbi
++    --enable-telx
+ )
+ 
+ # Additional configure options for macOS

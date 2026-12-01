@@ -1,0 +1,23 @@
+# Convert a Matroska display aspect ratio to the sample aspect ratio it means.
+#
+# A video track whose DisplayUnit is 3 stores its display size as an aspect
+# ratio, not in pixels. The demuxer reduced it to a sample aspect ratio with
+# numerator and denominator swapped, so a 720x576 track flagged 16:9 (SAR
+# 64:45) was shown at 0.88:1, about half its width. ffmpeg's Matroska muxer
+# writes DisplayUnit 3 for every track with non-square pixels, so most
+# anamorphic SD files were affected. Display units in pixels (0) were right.
+#
+# Upstream 74a3aae62e ("demux: mkv: fix the Display Aspect Ratio to Sample
+# Aspect Ratio conversion", 2026-09-18), unchanged. Reported as
+# harflabs/SwiftVLC#264.
+--- a/modules/demux/mkv/matroska_segment_parse.cpp
++++ b/modules/demux/mkv/matroska_segment_parse.cpp
+@@ -584,7 +584,7 @@ void matroska_segment_c::ParseTrackEntry( const KaxTrackEntry *m )
+                                      i_display_height * tk->fmt.video.i_visible_width, 0);
+                         break;
+                     case 3: // display aspect ratio
+-                        vlc_ureduce( &tk->fmt.video.i_sar_num, &tk->fmt.video.i_sar_den,
++                        vlc_ureduce( &tk->fmt.video.i_sar_den, &tk->fmt.video.i_sar_num,
+                                      i_display_height * tk->fmt.video.i_visible_width,
+                                      i_display_width * tk->fmt.video.i_visible_height, 0);
+                         break;
