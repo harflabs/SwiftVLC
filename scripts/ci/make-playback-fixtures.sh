@@ -1,7 +1,7 @@
 #!/bin/sh
 # Regenerates Tests/SwiftVLCTests/Fixtures/playback: small media for the
 # terminal-outcome, paused-time and video-output regressions of native
-# patches 0065-0069.
+# patches 0065-0069, and the Matroska aspect ratio of patch 0074.
 #
 # Usage: scripts/ci/make-playback-fixtures.sh [output-dir]
 set -eu
@@ -32,6 +32,14 @@ $ffmpeg $quiet -f lavfi -i "testsrc=size=320x136:rate=10:duration=2" \
   -vf "setsar=sar=817/816:max=10000" $h264 -g 10 -movflags +faststart \
   $exact "$out/inexact-sar.mp4"
 
+# 64x48 Matroska with a 3:2 sample aspect ratio, shown at 2:1. FFmpeg's
+# Matroska muxer stores the display size of non-square pixels as an aspect
+# ratio (DisplayUnit 3), which the demuxer has to invert into the SAR.
+# shellcheck disable=SC2086
+$ffmpeg $quiet -f lavfi -i "testsrc=size=96x48:rate=10:duration=2" \
+  -vf "scale=64:48,setsar=3/2" $h264 -g 10 \
+  $exact "$out/anamorphic-dar.mkv"
+
 # One video-only MPEG-TS program that changes from 160x90 to 320x180 after
 # 2 s: the decoder keeps its video output and restarts the display in place.
 # shellcheck disable=SC2086
@@ -42,4 +50,4 @@ $ffmpeg $quiet -f lavfi -i "testsrc=size=320x180:rate=30:duration=6" \
   $h264 -g 30 -bsf:v h264_mp4toannexb -output_ts_offset 2 $exact -f mpegts "$work/b.ts"
 cat "$work/a.ts" "$work/b.ts" > "$out/resolution-switch.ts"
 
-(cd "$out" && shasum -a 256 early-video-end.mp4 inexact-sar.mp4 resolution-switch.ts > SHA256SUMS)
+(cd "$out" && shasum -a 256 anamorphic-dar.mkv early-video-end.mp4 inexact-sar.mp4 resolution-switch.ts > SHA256SUMS)

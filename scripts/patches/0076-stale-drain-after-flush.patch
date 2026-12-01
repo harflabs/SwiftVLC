@@ -1,0 +1,46 @@
+# Do not complete a decoder drain that a flush overtook.
+#
+# DecoderThread drops the FIFO lock while ProcessInput(NULL) drains the
+# decoder. vlc_input_decoder_Flush() can run in that window: it clears
+# b_draining and queues the flush. The input then demuxes the new timeline,
+# and on a short file reaches EOF and calls vlc_input_decoder_Drain() again
+# before the decoder thread returns. On return the thread saw b_draining set
+# by that newer request and completed it at once: Decoder_VideoDrained()
+# marked the post-seek timeline drained before a single post-seek block had
+# been decoded. A strict frame step registered after the seek then found its
+# next picture "missing after drain" and was settled as NO_FRAME, which the
+# documented stepping pattern treats as the end of the media. The audio side
+# had the same race (vlc_aout_stream_Drain() on the stale timeline).
+#
+# The drain is now completed only when no flush is pending. A drain request
+# that arrived after the flush stays set and is honoured once the flush and
+# the blocks queued behind it have been processed, which is when it is true.
+#
+# Reported as harflabs/SwiftVLC#262: the native ordering probe failed once in
+# CI with "expected=879/0 actual=879/2" (precise paused seek to 500 ms on
+# twosec.mp4, then strict request 879). Tracing the decoder confirmed the
+# sequence above: drain in flight, flush, request 879, new drain request,
+# then Decoder_VideoDrained() with request 879 pending and the reconcile path
+# settling it. Holding the decoder thread for 300 ms after ProcessInput(NULL)
+# and pausing the probe 100 ms before the seek reproduces the CI line on
+# every run without this patch and never with it.
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -2649,7 +2649,16 @@ static void *DecoderThread( void *p_data )
+          * reloading, CC and packetizing. */
+         DecoderThread_ProcessInput( p_owner, frame );
+ 
+-        if( p_owner->b_draining && frame == NULL )
++        /* ProcessInput() drops the FIFO lock while it drains the decoder. A
++         * flush in that window belongs to a newer timeline: it clears
++         * b_draining, and the input can then reach EOF again and request a
++         * new drain before this thread observes the flush. That request is
++         * for blocks still queued behind the flush. Completing it here would
++         * mark the new timeline drained before any of its pictures were
++         * decoded, and settle a pending frame step as NO_FRAME. Leave it
++         * pending: it is honored once the flush and the queued blocks have
++         * been processed. */
++        if( p_owner->b_draining && frame == NULL && !p_owner->flushing )
+         {
+             p_owner->b_draining = false;
+ 

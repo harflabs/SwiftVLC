@@ -555,6 +555,13 @@ libVLC is licensed under
 linking may have licensing implications; see the
 [VLC licensing FAQ](https://www.videolan.org/legal.html).
 
+The prebuilt `libvlc.xcframework` is built from LGPL-compatible components
+only: its contribs are configured with `--disable-gpl`, FFmpeg without
+`--enable-gpl`, and, from 1.1.0, libzvbi is left out because parts of it are
+GPL-only. Teletext subtitles are decoded by VLC's own telx decoder, without
+interactive page navigation. Engines released up to 1.1.0-rc.2 include
+libzvbi.
+
 ## Acknowledgments
 
 SwiftVLC stands on the work of the [VideoLAN](https://www.videolan.org/)

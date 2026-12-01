@@ -2,6 +2,11 @@ import CLibVLC
 import Darwin
 
 /// Teletext color/action keys accepted by libVLC's teletext input API.
+///
+/// The prebuilt engine decodes teletext with VLC's telx decoder, which shows
+/// subtitle pages as text and has no page navigation: these keys have no
+/// effect on it. Interactive teletext needs libzvbi, which is left out of
+/// the engine because parts of it are GPL-only.
 public enum TeletextKey: Sendable, Hashable {
   /// Selects the red teletext action.
   case red
@@ -133,6 +138,9 @@ extension Player {
   /// ``currentMedia`` and its tracks. Reading this value before any
   /// media is loaded returns `100`. Use ``setTeletextPage(_:)`` to change
   /// the page with integer range validation.
+  ///
+  /// The prebuilt engine decodes teletext subtitles with VLC's telx decoder,
+  /// which picks the subtitle page itself; see ``setTeletextPage(_:)``.
   public var teletextPage: Int {
     access(keyPath: \.teletextPage)
     return Int(libvlc_video_get_teletext(pointer))
@@ -141,6 +149,12 @@ extension Player {
   /// Sets the current teletext page.
   ///
   /// Pass `0` to disable teletext, or a page in `1...999`.
+  ///
+  /// The prebuilt engine is built without libzvbi, whose sources are partly
+  /// GPL-only, and decodes teletext with VLC's LGPL telx decoder instead.
+  /// telx renders subtitle pages as text and has no page cache, so on that
+  /// engine `0` turns teletext subtitles off and any other page only turns
+  /// them on: the decoder chooses the subtitle page, not this value.
   ///
   /// - Throws: ``VLCError/invalidInput(_:)`` if `page` is outside
   ///   libVLC's page domain.
@@ -170,6 +184,8 @@ extension Player {
   }
 
   /// Sends a teletext color/action key.
+  ///
+  /// Has no effect on the prebuilt engine; see ``TeletextKey``.
   public func sendTeletextKey(_ key: TeletextKey) {
     guard
       let identity = beginNativeControlMutation(
