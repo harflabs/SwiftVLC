@@ -18,8 +18,8 @@ let package = Package(
   targets: [
     .binaryTarget(
       name: "libvlc",
-      url: "https://github.com/harflabs/SwiftVLC/releases/download/v1.1.0-rc.2/libvlc.xcframework.zip",
-      checksum: "1efcc9563036b523c837fd432cee906e573f42c4e37ec1c0b0dc56ce7d1a2ed3"
+      url: "https://github.com/harflabs/SwiftVLC/releases/download/v1.1.0-rc.3/libvlc.xcframework.zip",
+      checksum: "bb134241dc3ec72c69ff2a37e8b6b2d1543f6d1ed7bbdaa79a8d5a4ec2124207"
     ),
     .target(
       name: "CLibVLC",
