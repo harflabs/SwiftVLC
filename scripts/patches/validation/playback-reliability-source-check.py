@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the playback-reliability patches 0055-0075 in a patched VLC tree.
+"""Check the playback-reliability patches 0055-0076 in a patched VLC tree.
 
 Each guard is one connected code fragment and is mutation-checked, so a patch
 that is dropped, reverted or only partly applied cannot pass silently.
@@ -104,6 +104,9 @@ CHECKS = (
      r'--disable-iconv\s*--disable-zvbi\s*--disable-kate'),
     ('extras/package/apple/build.conf', '0075 configure neither detects zvbi nor drops telx',
      r'--disable-mad\s*--disable-zvbi\s*--enable-telx\s*\)'),
+    ('src/input/decoder.c', '0076 a drain overtaken by a flush stays pending',
+     r'DecoderThread_ProcessInput\( p_owner, frame \);\s*'
+     r'if\( p_owner->b_draining && frame == NULL && !p_owner->flushing \)\s*\{\s*p_owner->b_draining = false;'),
 )
 
 

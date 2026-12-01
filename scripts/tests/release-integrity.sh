@@ -2089,6 +2089,7 @@ expected_manifest_tail = [
     "cc9884ebc2a273a423e4bda0b0abe4d4bd99a5cf272f600ff64ed79be8eeba90  0073-audio-channel-extract-bounds.patch",
     "bbb52bf43c549c9c93816d0967beab2f3b56f232d84982d3beecac6e8e4721d1  0074-mkv-display-aspect-ratio.patch",
     "77905261626a0b63c6ca0b9eaf8fa02988ba5a543466776a44ba988769fa03b1  0075-build-without-zvbi.patch",
+    "6218171a449eacf4c1c2113e0539d124598f4f3a6e77204821ef0b5821e7ea06  0076-stale-drain-after-flush.patch",
 ]
 if manifest_lines[-len(expected_manifest_tail):] != expected_manifest_tail:
     sys.exit(
@@ -2096,7 +2097,7 @@ if manifest_lines[-len(expected_manifest_tail):] != expected_manifest_tail:
         "output identity 0041, adaptive ES recycling 0042, then text-subtitle "
         "callback 0043, deferred-resume correction 0044, playlist policy 0045, "
         "failure recovery 0046, LGPL2 live555 0047/0048, paused-seek clock 0049, seek video output 0050, subtitle demand 0051, H264 recovery 0052, clock origin 0053, resume ordering 0054, "
-        "then playback reliability 0055 through 0071, audio output 0072/0073, Matroska aspect 0074, no zvbi 0075: "
+        "then playback reliability 0055 through 0071, audio output 0072/0073, Matroska aspect 0074, no zvbi 0075, stale drain 0076: "
         f"got {manifest_lines[-len(expected_manifest_tail):]}"
     )
 
