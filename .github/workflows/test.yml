@@ -56,7 +56,9 @@ jobs:
     needs: native-changes
     if: needs.native-changes.outputs.build == 'true'
     runs-on: macos-26
-    timeout-minutes: 200
+    # Above the sum of the step ceilings below (204 minutes), which the engine
+    # build dominates.
+    timeout-minutes: 215
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -106,8 +108,12 @@ jobs:
             --archive Vendor/libvlc.xcframework/macos-arm64_x86_64/libvlc.a \
             --server "$RUNNER_TEMP/mediamtx/mediamtx" \
             --output .build/ci-results/rtsp
+      # The wall covers a cold build of the test target as well as the run:
+      # 528 seconds on one hosted runner and more than 600 on the next, where
+      # the build alone took 164. The idle ceiling is what catches a hang, so
+      # the wall only has to outlast a slow host.
       - name: Test Swift behavior against the new engine
-        timeout-minutes: 12
+        timeout-minutes: 23
         env:
           CI: "true"
           # Stream Swift/Foundation output to the idle watchdog even when piped.
@@ -119,7 +125,7 @@ jobs:
             -I "$RUNNER_TEMP/native-root/swiftvlc-libvlc-build/vlc/include" \
             -c scripts/ci/seek-videotoolbox-test-support.c \
             -o "$RUNNER_TEMP/seek-videotoolbox-test-support.o"
-          ./scripts/ci-run-with-timeouts.py 600 180 \
+          ./scripts/ci-run-with-timeouts.py 1200 180 \
             xcrun --toolchain "$TOOLCHAINS" swift test --no-parallel \
             --cache-path "$RUNNER_TEMP/native-swift-cache" \
             -Xswiftc -DSWIFTVLC_NATIVE_VIDEOTOOLBOX_TESTS \
