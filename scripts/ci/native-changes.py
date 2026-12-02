@@ -20,6 +20,7 @@ def needs_build(paths):
         "Tests/SwiftVLCTests/Player/HLSDiscontinuityPlaybackTests.swift",
         "Tests/SwiftVLCTests/Player/RateChangePlaybackTests.swift",
         "Tests/SwiftVLCTests/Player/PlaybackOutcomeNativeTests.swift",
+        "Tests/SwiftVLCTests/Player/StreamingResilienceTests.swift",
         "Tests/SwiftVLCTests/Support/SeekVideoSink.swift",
         "Tests/SwiftVLCTests/Fixtures/paused-seek.mp4",
         "Package.swift", WORKFLOW,

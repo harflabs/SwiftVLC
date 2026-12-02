@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the playback-reliability patches 0055-0076 in a patched VLC tree.
+"""Check the playback-reliability patches 0055-0078 in a patched VLC tree.
 
 Each guard is one connected code fragment and is mutation-checked, so a patch
 that is dropped, reverted or only partly applied cannot pass silently.
@@ -107,6 +107,44 @@ CHECKS = (
     ('src/input/decoder.c', '0076 a drain overtaken by a flush stays pending',
      r'DecoderThread_ProcessInput\( p_owner, frame \);\s*'
      r'if\( p_owner->b_draining && frame == NULL && !p_owner->flushing \)\s*\{\s*p_owner->b_draining = false;'),
+    ('modules/access/http/access.c', '0077 the first address survives a redirection',
+     r'var_Create\(access, "http-origin", VLC_VAR_STRING\);\s*'
+     r'var_SetString\(access, "http-origin", access->psz_url\);'),
+    ('modules/access/http/access.c', '0077 a silent call is interrupted at its deadline',
+     r'else if \(vlc_tick_now\(\) >= sys->deadline\)\s*\{\s*sys->expired = true;\s*sys->armed = false;\s*'
+     r'vlc_interrupt_kill\(sys->intr\);'),
+    ('modules/access/http/access.c', '0077 a body read is bounded by the stall timeout and the recovery budget',
+     r'timeout = FileBound\(sys, timeout\);\s*bool stalled;\s*'
+     r'block_t \*block = GuardedRead\(sys, timeout, &stalled\);'),
+    ('modules/access/http/access.c', '0077 a recovery request never outlasts the recovery budget',
+     r'if \(GuardedSeek\(sys, res, pos, FileBound\(sys, timeout\), &stalled\)\)'),
+    ('modules/access/http/access.c', '0077 the address in use is asked again in every round',
+     r'bool rerouted = false;\s*struct vlc_http_resource \*res =\s*'
+     r'FileOpenAt\(access, sys->url, pos, timeout, &mgr, &url, &status\);'),
+    ('modules/access/http/access.c', '0077 every request target gets its own connection manager',
+     r'struct vlc_http_mgr \*mgr = vlc_http_mgr_create\(VLC_OBJECT\(access\),\s*sys->jar\);\s*'
+     r'if \(unlikely\(mgr == NULL\)\)\s*break;\s*'
+     r'struct vlc_http_resource \*res =\s*vlc_http_file_create\(mgr, cur, sys->ua, sys->referer\);'),
+    ('modules/access/http/access.c', '0077 a transfer is re-established through the first address',
+     r'if \(res == NULL && sys->origin != NULL && !vlc_killed\(\)\)\s*\{\s*'
+     r'res = FileOpenAt\(access, sys->origin, pos, timeout, &mgr, &url,\s*&status\);'),
+    ('modules/access/http/access.c', '0077 a body that ends early is not the end of the resource',
+     r'if \(!error && \(sys->size == UINT64_MAX \|\| sys->offset >= sys->size\s*'
+     r'\|\| vlc_http_res_get_status\(sys->resource\) == 416\)\)\s*break;'),
+    ('modules/access/http/access.c', '0077 an access that gives up says so',
+     r'sys->failed = true;\s*var_SetBool\(access, "access-failed", true\);'),
+    ('src/input/access.c', '0078 the failure of the access is read through the stream chain',
+     r'bool stream_AccessFailed\(stream_t \*s\)\s*\{\s*while \(s->s != NULL\)\s*s = s->s;\s*'
+     r'if \(s->pf_control == AStreamControl\)\s*s = s->p_sys;\s*return var_GetBool\(s, "access-failed"\);'),
+    ('src/input/input.c', '0078 a failed source ends in an error once its data was played',
+     r'if\( !eof_signaled && InputSourceFailed\( p_input \) \)\s*\{\s*msg_Err\([^;]*\);\s*'
+     r'input_SendEventFailure\( p_input,\s*VLC_INPUT_FAILURE_SOURCE \);\s*'
+     r'input_ChangeState\( p_input, ERROR_S, VLC_TICK_INVALID \);\s*break;'),
+    ('src/input/input.c', '0078 the media that reached its length ended',
+     r'if\( !stream_AccessFailed\( p_demux \) \)\s*return false;'),
+    ('src/input/input.c', '0078 a demux error over a failed access is a source failure',
+     r'p_input, p_demux->s == NULL \|\| stream_AccessFailed\( p_demux \)\s*'
+     r'\? VLC_INPUT_FAILURE_SOURCE\s*: VLC_INPUT_FAILURE_DEMUX\);'),
 )
 
 

@@ -1,0 +1,146 @@
+# An access that gave up is a source failure, not the end of the media.
+#
+# A stream access has no way to report an error from a read: it reports the
+# end of the stream, the demux runs out of data, and the input ends. A
+# transfer that could not be re-established therefore ended the session like
+# a file played to its last sample, and applications that act on a natural
+# end (mark as watched, play the next item) did so in the middle of a film.
+#
+# The HTTP access now sets "access-failed" on its object when it gives up
+# (patch 0077). stream_AccessFailed() finds the access under any stream or
+# demux of a chain and reads it. When the master demux reports the end and
+# its access failed, the input:
+#
+# - still lets everything that was received play, as at a real end, instead
+#   of entering the error state at once and discarding what was buffered;
+# - then raises VLC_INPUT_FAILURE_SOURCE and enters ERROR_S where it would
+#   have sent INPUT_EVENT_EOF. The player reports the source failure (patch
+#   0065 attributes a terminal error to the failure that caused it).
+#
+# The end remains an end when the requested stop time was reached, or when
+# the demux got to within a second of the length of the media: read-ahead can
+# fail on trailing bytes that the demux never needed. A demux that returns
+# an error, rather than the end, over a failed access is likewise reported
+# as a source failure and not as a demux failure.
+#
+# Only an access that sets the variable is affected. Every other access, and
+# an HTTP stream of unknown size whose server closes the connection, ends as
+# before.
+--- a/src/input/access.c
++++ b/src/input/access.c
+@@ -33,6 +33,7 @@
+ #include <vlc_modules.h>
+ #include <vlc_interrupt.h>
+ #include <vlc_access.h>
++#include <vlc_variables.h>
+ 
+ #include "stream.h"
+ 
+@@ -278,6 +279,15 @@
+     stream_t *access = s->p_sys;
+ 
+     vlc_stream_Delete(access);
++}
++
++bool stream_AccessFailed(stream_t *s)
++{
++    while (s->s != NULL)
++        s = s->s;
++    if (s->pf_control == AStreamControl)
++        s = s->p_sys;
++    return var_GetBool(s, "access-failed");
+ }
+ 
+ stream_t *stream_AccessNew(vlc_object_t *parent, input_thread_t *input,
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -681,13 +681,47 @@
+     }
+     else if( i_ret == VLC_DEMUXER_EGENERIC )
+     {
++        /* A demux that reports an error because its access gave up did not
++         * fail by itself. */
+         input_SendEventFailure(
+-            p_input, p_demux->s == NULL ? VLC_INPUT_FAILURE_SOURCE
+-                                        : VLC_INPUT_FAILURE_DEMUX);
++            p_input, p_demux->s == NULL || stream_AccessFailed( p_demux )
++                         ? VLC_INPUT_FAILURE_SOURCE
++                         : VLC_INPUT_FAILURE_DEMUX);
+         input_ChangeState( p_input, ERROR_S, VLC_TICK_INVALID );
+     }
+     else if( p_priv->i_slave > 0 )
+         SlaveDemux( p_input );
++}
++
++/**
++ * Tells whether the master source ran out of data before the media ended.
++ *
++ * An access can only report the end of its stream, so a transfer that could
++ * not be re-established reaches the demux, and then the input, as an end.
++ * The access says so (stream_AccessFailed()). The end is still the end if
++ * the requested stop time was reached, or if the demux got to the end of the
++ * media anyway: read-ahead can fail on bytes that the demux never needed.
++ */
++static bool InputSourceFailed( input_thread_t *p_input )
++{
++    input_thread_private_t *p_priv = input_priv(p_input);
++    demux_t *p_demux = p_priv->master->p_demux;
++
++    if( !stream_AccessFailed( p_demux ) )
++        return false;
++
++    vlc_tick_t i_time, i_length;
++    bool b_live = false;
++
++    if( demux_Control( p_demux, DEMUX_GET_TIME, &i_time ) )
++        return true;
++    if( p_priv->i_stop > 0 && i_time >= p_priv->i_stop )
++        return false;
++    if( demux_Control( p_demux, DEMUX_GET_LENGTH, &i_length, &b_live ) == 0
++     && !b_live && i_length > 0
++     && i_time >= i_length - VLC_TICK_FROM_SEC(1) )
++        return false;
++    return true;
+ }
+ 
+ static vlc_tick_t InputSourceGetLength( input_source_t *source, input_item_t *item,
+@@ -826,6 +860,18 @@
+             else
+             {
+                 bool eof_handled;
++                if( !eof_signaled && InputSourceFailed( p_input ) )
++                {
++                    /* Everything that was received has been played, as at a
++                     * real end. This is where the media stops, not where it
++                     * ends. */
++                    msg_Err( p_input,
++                             "source failed before the end of the media" );
++                    input_SendEventFailure( p_input,
++                                            VLC_INPUT_FAILURE_SOURCE );
++                    input_ChangeState( p_input, ERROR_S, VLC_TICK_INVALID );
++                    break;
++                }
+                 if( !eof_signaled )
+                 {
+                     eof_handled =
+--- a/src/input/stream.h
++++ b/src/input/stream.h
+@@ -47,6 +47,18 @@
+                            const char *);
+ 
+ /**
++ * Tells whether the access under a stream or demux gave up.
++ *
++ * An access has no way to report an error from a read: it can only report
++ * the end. One that could not re-establish its transfer sets its
++ * "access-failed" variable, so that the end it reports is not taken for the
++ * end of the media.
++ *
++ * \param s any stream or demux of a chain made by stream_AccessNew()
++ */
++bool stream_AccessFailed(stream_t *s);
++
++/**
+  * Probes stream filters automatically.
+  *
+  * This function automatically and repeatedly probes for applicable stream

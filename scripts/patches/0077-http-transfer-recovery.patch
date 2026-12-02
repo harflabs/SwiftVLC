@@ -1,0 +1,932 @@
+# Re-establish an HTTP transfer instead of reporting the end of the stream.
+#
+# The HTTP access (modules/access/http) had no notion of a recoverable
+# transport error. Three gaps, each reproduced against a real provider and
+# against a local server:
+#
+# - The address a transfer runs on is often not the one that was opened. A
+#   provider answers the address the user plays with a redirection to an
+#   address that is valid for one session, and can revoke it while its open
+#   transfer keeps flowing. The core follows the redirection by opening the
+#   access again on the target (access_New), so the access never knew the
+#   first address. Once the session address was revoked, every later range
+#   request - each backward seek, a forward seek past the read-ahead, any
+#   reconnection - was refused, and the refusal travelled up as the end of
+#   the stream. One session sent 314 refused requests in 29 seconds with a
+#   frozen picture and then ended "naturally" 62 seconds into a 103 minute
+#   file. Only reopening the media, which asks for a new address, recovered.
+# - Nothing bounded how long a connection may stay silent: vlc_tls_Read()
+#   polls without a timeout. A transfer that stopped without closing froze
+#   playback until the peer closed it (71 seconds of silence and 41 seconds
+#   of frozen picture in the field), and for ever against a peer that never
+#   does.
+# - A failed read was retried once, at the same address. A body that ended
+#   before the size the server declared was an end of stream.
+#
+# For a file resource (not http-continuous) the access now:
+#
+# - Remembers the address a chain of redirections started from, in the
+#   "http-origin" variable of the access object, which outlives the module
+#   being opened again on each target.
+# - Runs every blocking call (response, range request, body read) in an
+#   interruption context of its own, which a one-shot timer kills once the
+#   call has been silent for http-stall-timeout seconds (10 by default, 0
+#   waits for ever). The first bytes of a response, and a stream that cannot
+#   be resumed, get three times that. Stopping the caller still interrupts
+#   the call, through the forwarding of its own context.
+# - On a refused range request, a failed or silent connection, or a body that
+#   ends before the declared size: closes the transfer and asks again for the
+#   offset it needs, where the transfer was and then through the first
+#   address, following its redirections. Both are asked in every round: a
+#   refusal may be a passing error, and the first address may be the one that
+#   is down. The first round is immediate; the delay between rounds then
+#   doubles from 250 ms to 4 s. An answer is accepted only if it is that
+#   range of a resource of the same size.
+# - Makes each of those requests through a connection manager of its own. A
+#   manager keeps one connection and reuses it whatever the host of the next
+#   request, which is harmless only as long as every redirection gets a new
+#   access: here the request for the target of a redirection would be sent
+#   to the server that issued it.
+# - Gives up once http-recovery-timeout seconds (40 by default) passed
+#   without a single byte. No request or read made meanwhile is given longer
+#   than what is left of that time (and never less than a second), so a
+#   server that accepts requests and stays silent cannot stretch it. It
+#   gives up at once when the stream cannot be resumed (no range support, or
+#   no declared size and a transfer that failed rather than closed). It then
+#   sets "access-failed" on the access object. Patch 0078 makes the input
+#   report that as a failure; by itself an access can only report an end.
+# - Closes the transfer in progress before a range request once such a
+#   request was refused and then accepted with the transfer closed: some
+#   servers allow one connection per account, and a seek opened the new
+#   connection before closing the old one.
+# - Answers a seek at or past the declared size without a request, and takes
+#   "range not satisfiable" for the end only when the server places the end
+#   at or before the offset.
+# - Answers controls from what the first response said, as the resource is
+#   replaced from the reading thread.
+#
+# Unchanged: http-continuous resources, the legacy HTTP access (http.c, whose
+# http-reconnect option never applied here), redirections while opening,
+# which the core still follows, and the prefetch filter. A resumed response
+# is matched to the original by size only: no validator is sent, because
+# session addresses are commonly served by different hosts whose entity tags
+# differ for the same file.
+#
+# Verified on macOS with the production player path against a local provider
+# simulator whose session address lives on another host (revoked address,
+# refused, dropped and silent transfers, single-connection servers, a dead
+# service, streams without ranges or without a size, natural ends), and
+# against the provider the report came from: with the session address
+# revoked mid-play, the transfer resumed through the first address within
+# 0.4 s of the refused seek, where the unpatched engine froze and then ended.
+--- a/modules/access/http/access.c
++++ b/modules/access/http/access.c
+@@ -32,37 +32,581 @@
+ 
+ #include <vlc_common.h>
+ #include <vlc_access.h>
++#include <vlc_block.h>
++#include <vlc_interrupt.h>
+ #include <vlc_keystore.h>
+ #include <vlc_plugin.h>
++#include <vlc_strings.h>
+ #include <vlc_url.h>
++#include <vlc_variables.h>
+ 
+ #include "connmgr.h"
++#include "message.h"
+ #include "resource.h"
+ #include "file.h"
+ #include "live.h"
+ 
++/* Redirections followed when a transfer is re-established. */
++#define HTTP_REDIRECT_MAX 5
++
+ typedef struct
+ {
+     struct vlc_http_mgr *manager;
+     struct vlc_http_resource *resource;
++
++    /* The fields below are only used for a file (non-continuous) resource. */
++    void *jar;
++    char *ua;
++    char *referer;
++    char *username;
++    char *password;
++    char *login_url;  /**< URL the credentials were obtained for */
++    char *origin;     /**< URL requested before HTTP redirections, or NULL */
++    char *url;        /**< URL of the current resource */
++
++    uint64_t offset;  /**< offset of the next byte to deliver */
++    uint64_t size;    /**< size of the resource, UINT64_MAX if unknown */
++    bool can_seek;
++    char *content_type;
++
++    bool broken;      /**< the current response cannot deliver offset */
++    bool unread;      /**< nothing was read from the current response yet */
++    bool close_first; /**< a request was refused while a transfer was open */
++    bool failed;      /**< the transfer could not be re-established */
++    unsigned stalls;  /**< stalls in a row without a byte in between */
++    unsigned retries; /**< recovery rounds without a byte in between */
++    vlc_tick_t trouble; /**< when the current run of failures began, or 0 */
++    vlc_tick_t stall_timeout;
++    vlc_tick_t recovery_timeout;
++
++    /* Stall watchdog */
++    vlc_mutex_t lock;
++    vlc_interrupt_t *intr; /**< context the blocking calls run in */
++    vlc_tick_t deadline;   /**< when the call in progress has stalled, or 0 */
++    vlc_tick_t fire;       /**< when the timer is set to fire, if armed */
++    bool expired;
++    bool armed;
++    bool has_timer;
++    vlc_timer_t timer;
+ } access_sys_t;
+ 
++/*
++ * Stall watchdog
++ *
++ * Nothing in the HTTP stack bounds how long a connection may stay silent: a
++ * request, a response or a body read waits until the peer sends something or
++ * closes. Every blocking call of a file resource therefore runs in an
++ * interruption context of its own, which a timer kills once the deadline of
++ * the call has passed. Stopping the caller still interrupts the call, through
++ * the forwarding of its own context.
++ */
++struct guard
++{
++    vlc_interrupt_t *outer;
++    void *forward[2];
++    bool active;
++};
++
++static void Watchdog(void *data)
++{
++    access_sys_t *sys = data;
++
++    vlc_mutex_lock(&sys->lock);
++    if (sys->deadline == 0 || sys->expired)
++        sys->armed = false;
++    else if (vlc_tick_now() >= sys->deadline)
++    {
++        sys->expired = true;
++        sys->armed = false;
++        vlc_interrupt_kill(sys->intr);
++    }
++    else
++    {   /* Another call started since the timer was set. */
++        sys->fire = sys->deadline;
++        vlc_timer_schedule(sys->timer, true, sys->fire, VLC_TIMER_FIRE_ONCE);
++    }
++    vlc_mutex_unlock(&sys->lock);
++}
++
++static void GuardEnter(access_sys_t *sys, struct guard *g, vlc_tick_t timeout)
++{
++    g->active = sys->has_timer && sys->intr != NULL && timeout > 0;
++    if (!g->active)
++        return;
++
++    vlc_mutex_lock(&sys->lock);
++    sys->expired = false;
++    sys->deadline = vlc_tick_now() + timeout;
++    /* The timer is left alone while it fires early enough: a read is too
++     * frequent to reschedule it every time. It may still be set for the
++     * later deadline of a call that was given more time. */
++    if (!sys->armed || sys->deadline < sys->fire)
++    {
++        sys->armed = true;
++        sys->fire = sys->deadline;
++        vlc_timer_schedule(sys->timer, true, sys->fire, VLC_TIMER_FIRE_ONCE);
++    }
++    vlc_mutex_unlock(&sys->lock);
++
++    vlc_interrupt_forward_start(sys->intr, g->forward);
++    g->outer = vlc_interrupt_set(sys->intr);
++}
++
++/** Leaves a guarded call. Returns true if the watchdog interrupted it. */
++static bool GuardLeave(access_sys_t *sys, struct guard *g)
++{
++    if (!g->active)
++        return false;
++
++    vlc_interrupt_set(g->outer);
++    vlc_interrupt_forward_stop(g->forward);
++
++    vlc_mutex_lock(&sys->lock);
++    bool expired = sys->expired;
++
++    sys->deadline = 0;
++    sys->expired = false;
++    if (expired)
++    {   /* A killed context stays killed. */
++        vlc_interrupt_destroy(sys->intr);
++        sys->intr = vlc_interrupt_create();
++    }
++    vlc_mutex_unlock(&sys->lock);
++    return expired;
++}
++
++static int GuardedStatus(access_sys_t *sys, vlc_tick_t timeout)
++{
++    struct guard g;
++
++    GuardEnter(sys, &g, timeout);
++    int status = vlc_http_res_get_status(sys->resource);
++    GuardLeave(sys, &g);
++    return status;
++}
++
++static int GuardedSeek(access_sys_t *sys, struct vlc_http_resource *res,
++                       uint64_t pos, vlc_tick_t timeout, bool *restrict stalled)
++{
++    struct guard g;
++
++    GuardEnter(sys, &g, timeout);
++    int ret = vlc_http_file_seek(res, pos);
++    *stalled = GuardLeave(sys, &g);
++    return ret;
++}
++
++static block_t *GuardedRead(access_sys_t *sys, vlc_tick_t timeout,
++                            bool *restrict stalled)
++{
++    struct guard g;
++
++    GuardEnter(sys, &g, timeout);
++    block_t *block = vlc_http_res_read(sys->resource);
++    *stalled = GuardLeave(sys, &g);
++    return block;
++}
++
++/*
++ * Transfer recovery
++ *
++ * The core follows an HTTP redirection by opening a new access on the target,
++ * so the access that ends up reading the resource only knows where it was
++ * redirected to. That address is often valid for one session only (a token
++ * issued by the address the user asked for), and nothing here could ask for a
++ * new one: once the token was revoked, every later range request was refused,
++ * and the refusal travelled up as the end of the stream.
++ *
++ * The first address is now remembered across redirections. A range request
++ * that is refused, a connection that fails or goes silent, and a body that
++ * ends before the size the server declared, are retried: first where the
++ * transfer was, then through the first address, with a delay that grows
++ * between rounds, until http-recovery-timeout has passed without a byte.
++ * Only then does the access fail, and it says so ("access-failed") instead of
++ * reporting an end.
++ */
++
++/**
++ * Bounds the patience for a call by what is left of the recovery budget.
++ *
++ * While a transfer is being re-established, a server that accepts requests
++ * and then stays silent would otherwise be given a full stall timeout by
++ * every request, and the stream would fail long after http-recovery-timeout.
++ * A call is still given a second, so that the last attempt is a real one.
++ */
++static vlc_tick_t FileBound(const access_sys_t *sys, vlc_tick_t timeout)
++{
++    if (sys->trouble == 0 || timeout == 0)
++        return timeout;
++
++    vlc_tick_t left = sys->trouble + sys->recovery_timeout - vlc_tick_now();
++    if (left < VLC_TICK_FROM_SEC(1))
++        left = VLC_TICK_FROM_SEC(1);
++    return timeout < left ? timeout : left;
++}
++
++/**
++ * Tells whether a "range not satisfiable" answer places the end of the
++ * resource at or before an offset.
++ */
++static bool FileEndsBefore(const access_sys_t *sys,
++                           struct vlc_http_resource *res, uint64_t pos)
++{
++    uintmax_t size = vlc_http_file_get_size(res);
++
++    if (size != UINTMAX_MAX)
++        return size <= pos;
++    /* The server does not say where the end is. Believe it if the first
++     * response did not say either. */
++    return sys->size == UINT64_MAX;
++}
++
++/**
++ * Requests a URL at an offset and follows its HTTP redirections.
++ *
++ * Every request is made through a connection manager of its own. A manager
++ * keeps one connection and reuses it for the next request whatever its host:
++ * the core never notices, because it opens a new access for each redirection,
++ * but here the request for the target of a redirection would be sent to the
++ * server that issued it.
++ *
++ * @param mgrp [out] connection manager of the resource (on success)
++ * @param final [out] URL that answered (on success)
++ * @param status [out] last HTTP status, -1 if a request got no response
++ * @return a resource positioned at the offset, or NULL
++ */
++static struct vlc_http_resource *FileOpenAt(stream_t *access, const char *url,
++                                            uint64_t pos, vlc_tick_t timeout,
++                                            struct vlc_http_mgr **restrict mgrp,
++                                            char **restrict final,
++                                            int *restrict status)
++{
++    access_sys_t *sys = access->p_sys;
++    char *cur = strdup(url);
++
++    *status = -1;
++
++    for (unsigned hops = 0; cur != NULL && hops <= HTTP_REDIRECT_MAX; hops++)
++    {
++        struct vlc_http_mgr *mgr = vlc_http_mgr_create(VLC_OBJECT(access),
++                                                       sys->jar);
++        if (unlikely(mgr == NULL))
++            break;
++
++        struct vlc_http_resource *res =
++            vlc_http_file_create(mgr, cur, sys->ua, sys->referer);
++        if (res == NULL)
++        {
++            vlc_http_mgr_destroy(mgr);
++            break;
++        }
++
++        if (sys->username != NULL && sys->login_url != NULL
++         && !strcmp(cur, sys->login_url))
++            vlc_http_res_set_login(res, sys->username, sys->password);
++
++        bool stalled, redirected = false;
++
++        if (GuardedSeek(sys, res, pos, FileBound(sys, timeout), &stalled))
++            *status = -1;
++        else
++        {
++            *status = vlc_http_res_get_status(res);
++
++            if (*status / 100 == 3)
++            {
++                char *next = vlc_http_res_get_redirect(res);
++
++                free(cur);
++                cur = next;
++                /* Anything else would need another access. */
++                redirected = cur != NULL
++                    && (!vlc_ascii_strncasecmp(cur, "http://", 7)
++                     || !vlc_ascii_strncasecmp(cur, "https://", 8));
++            }
++            else if (*status == 206 || (pos == 0 && *status / 100 == 2))
++            {
++                uintmax_t size = vlc_http_file_get_size(res);
++
++                if (sys->size == UINT64_MAX || size == sys->size)
++                    goto found;
++                msg_Err(access, "resource changed (size %ju, was %"PRIu64")",
++                        size, sys->size);
++                *status = 200; /* not something a retry here can fix */
++            }
++            else if (*status == 416 && FileEndsBefore(sys, res, pos))
++                goto found; /* reading reports the end */
++        }
++
++        vlc_http_res_destroy(res);
++        vlc_http_mgr_destroy(mgr);
++        if (!redirected)
++            break;
++        continue;
++
++    found:
++        *mgrp = mgr;
++        *final = cur;
++        return res;
++    }
++
++    free(cur);
++    return NULL;
++}
++
++/** Drops the current transfer and its connection. */
++static void FileDisconnect(access_sys_t *sys)
++{
++    if (sys->resource != NULL)
++    {
++        vlc_http_res_destroy(sys->resource);
++        sys->resource = NULL;
++    }
++
++    if (sys->manager != NULL)
++    {
++        vlc_http_mgr_destroy(sys->manager);
++        sys->manager = NULL;
++    }
++}
++
++/**
++ * Re-establishes the transfer at an offset.
++ *
++ * The broken transfer is closed before the new request is made: a server
++ * that allows one connection per account refuses the request otherwise.
++ *
++ * @param reopen true if the server only refused a request made while the
++ *               previous transfer was still open
++ * @return 0 on success, -1 if the caller was stopped or recovery was given up
++ */
++static int FileRecover(stream_t *access, uint64_t pos, bool reopen)
++{
++    access_sys_t *sys = access->p_sys;
++
++    if (sys->trouble == 0)
++    {
++        sys->trouble = vlc_tick_now();
++        sys->retries = 0;
++    }
++
++    for (unsigned round = 0;; round++)
++    {
++        if (vlc_killed())
++            return -1;
++
++        /* The first round of a run of failures is immediate. The delay
++         * then doubles from 250 ms to 4 s, whether the earlier rounds
++         * failed or succeeded without delivering a byte. */
++        if (sys->retries > 0)
++        {
++            vlc_tick_t left = sys->trouble + sys->recovery_timeout
++                            - vlc_tick_now();
++            if (left <= 0)
++                break;
++
++            vlc_tick_t delay = VLC_TICK_FROM_MS(250)
++                               << (sys->retries < 5 ? sys->retries - 1 : 4);
++            if (delay > left)
++                delay = left;
++            if (vlc_msleep_i11e(delay) && vlc_killed())
++                return -1;
++            if (delay == left)
++                break; /* the delay used up what was left */
++        }
++
++        FileDisconnect(sys);
++
++        const vlc_tick_t timeout =
++            sys->stall_timeout * (sys->retries < 2 ? sys->retries + 1 : 3);
++
++        sys->retries++;
++        struct vlc_http_mgr *mgr = NULL;
++        char *url = NULL;
++        int status = -1;
++        bool rerouted = false;
++
++        /* Where the transfer was, every round: a refusal may be a passing
++         * error, and the first address may be the one that is down. */
++        struct vlc_http_resource *res =
++            FileOpenAt(access, sys->url, pos, timeout, &mgr, &url, &status);
++
++        /* Then the address that led there, which may know better. */
++        if (res == NULL && sys->origin != NULL && !vlc_killed())
++        {
++            res = FileOpenAt(access, sys->origin, pos, timeout, &mgr, &url,
++                             &status);
++            rerouted = res != NULL;
++        }
++
++        if (res != NULL)
++        {
++            free(sys->url);
++            sys->url = url;
++            sys->manager = mgr;
++            sys->resource = res;
++            sys->broken = false;
++            sys->unread = true;
++            if (reopen && round == 0 && !rerouted)
++                sys->close_first = true;
++            else
++                msg_Info(access, "transfer resumed at offset %"PRIu64"%s",
++                         pos,
++                         rerouted ? " through the original location" : "");
++            return 0;
++        }
++
++        if (status / 100 == 2)
++            break; /* the server ignores ranges, or serves something else */
++    }
++
++    return -1;
++}
++
++static void FileFail(stream_t *access)
++{
++    access_sys_t *sys = access->p_sys;
++
++    msg_Err(access, "transfer failed at offset %"PRIu64, sys->offset);
++    sys->failed = true;
++    var_SetBool(access, "access-failed", true);
++}
++
+ static block_t *FileRead(stream_t *access, bool *restrict eof)
+ {
+     access_sys_t *sys = access->p_sys;
+ 
+-    block_t *b = vlc_http_file_read(sys->resource);
+-    if (b == NULL)
+-        *eof = true;
+-    return b;
++    while (!sys->failed)
++    {
++        if (vlc_killed())
++            return NULL;
++
++        if (sys->offset >= sys->size)
++            break; /* end of the resource: nothing to request */
++
++        if (sys->resource == NULL || sys->broken)
++        {
++            if (FileRecover(access, sys->offset, false))
++            {
++                if (vlc_killed())
++                    return NULL;
++                FileFail(access);
++                break;
++            }
++        }
++
++        /* The first bytes of a response are awaited as long as the response
++         * itself, and so is a resource that cannot be resumed. A transfer
++         * that stalled again without delivering anything in between gets
++         * twice the time it had. */
++        vlc_tick_t timeout = sys->stall_timeout
++                             << (sys->stalls < 2 ? sys->stalls : 2);
++        if ((sys->unread || !sys->can_seek) && timeout < 3 * sys->stall_timeout)
++            timeout = 3 * sys->stall_timeout;
++        timeout = FileBound(sys, timeout);
++
++        bool stalled;
++        block_t *block = GuardedRead(sys, timeout, &stalled);
++
++        if (block != NULL && block != vlc_http_error)
++        {
++            sys->offset += block->i_buffer;
++            sys->unread = false;
++            sys->stalls = 0;
++            sys->retries = 0;
++            sys->trouble = 0;
++            return block;
++        }
++
++        if (vlc_killed())
++            return NULL;
++
++        const bool error = stalled || block == vlc_http_error;
++
++        /* The body ended where the server said it would, or the server
++         * says that the resource ends before this offset. */
++        if (!error && (sys->size == UINT64_MAX || sys->offset >= sys->size
++                    || vlc_http_res_get_status(sys->resource) == 416))
++            break;
++
++        /* The transfer stalled, failed, or ended before the size that the
++         * server declared. */
++        msg_Warn(access, "transfer %s at offset %"PRIu64,
++                 stalled ? "stalled" : "interrupted", sys->offset);
++
++        if (!sys->can_seek)
++        {   /* Nothing can be resumed, but this is not an end either. */
++            FileFail(access);
++            break;
++        }
++
++        if (stalled)
++            sys->stalls++;
++        sys->broken = true;
++    }
++
++    *eof = true;
++    return NULL;
+ }
+ 
+ static int FileSeek(stream_t *access, uint64_t pos)
+ {
+     access_sys_t *sys = access->p_sys;
++    bool reopen = false;
+ 
+-    if (vlc_http_file_seek(sys->resource, pos))
++    if (sys->failed || vlc_killed())
++        return VLC_EGENERIC;
++
++    if (pos >= sys->size)
++    {   /* Nothing to request. A server may answer such a range with the
++         * whole resource, which is not a failure of the transfer. The
++         * transfer in progress is left where it is for the next seek. */
++        sys->offset = pos;
++        return VLC_SUCCESS;
++    }
++
++    if (sys->resource != NULL && !sys->broken && !sys->close_first)
++    {
++        bool stalled;
++
++        if (GuardedSeek(sys, sys->resource, pos,
++                        FileBound(sys, 3 * sys->stall_timeout), &stalled) == 0
++         && (vlc_http_res_get_status(sys->resource) != 416
++          || FileEndsBefore(sys, sys->resource, pos)))
++        {
++            sys->offset = pos;
++            sys->unread = true;
++            sys->stalls = 0;
++            sys->retries = 0;
++            sys->trouble = 0;
++            return VLC_SUCCESS;
++        }
++        if (vlc_killed() || !sys->can_seek)
++            return VLC_EGENERIC;
++
++        msg_Warn(access, "seek to offset %"PRIu64" %s", pos,
++                 stalled ? "stalled" : "failed");
++        /* A server that answers once the transfer is closed allows one
++         * connection. One that did not answer at all says nothing. */
++        reopen = !stalled;
++    }
++
++    if (FileRecover(access, pos, reopen || sys->close_first))
++    {
++        if (!vlc_killed())
++        {
++            sys->offset = pos;
++            FileFail(access);
++        }
+         return VLC_EGENERIC;
++    }
++
++    /* A new position is a new start: what is retried without progress is
++     * the reading of one position. */
++    sys->offset = pos;
++    sys->stalls = 0;
++    sys->retries = 0;
++    sys->trouble = 0;
+     return VLC_SUCCESS;
+ }
+ 
+@@ -70,10 +614,12 @@
+ {
+     access_sys_t *sys = access->p_sys;
+ 
++    /* The resource is replaced when a transfer is re-established, from the
++     * reading thread: answer from what the first response said. */
+     switch (query)
+     {
+         case STREAM_CAN_SEEK:
+-            *va_arg(args, bool *) = vlc_http_file_can_seek(sys->resource);
++            *va_arg(args, bool *) = sys->can_seek;
+             break;
+ 
+         case STREAM_CAN_FASTSEEK:
+@@ -86,14 +632,11 @@
+             break;
+ 
+         case STREAM_GET_SIZE:
+-        {
+-            uintmax_t val = vlc_http_file_get_size(sys->resource);
+-            if (val >= UINT64_MAX)
++            if (sys->size == UINT64_MAX)
+                 return VLC_EGENERIC;
+ 
+-            *va_arg(args, uint64_t *) = val;
++            *va_arg(args, uint64_t *) = sys->size;
+             break;
+-        }
+ 
+         case STREAM_GET_PTS_DELAY:
+             *va_arg(args, vlc_tick_t *) = VLC_TICK_FROM_MS(
+@@ -101,7 +644,8 @@
+             break;
+ 
+         case STREAM_GET_CONTENT_TYPE:
+-            *va_arg(args, char **) = vlc_http_file_get_type(sys->resource);
++            *va_arg(args, char **) = (sys->content_type != NULL)
++                ? strdup(sys->content_type) : NULL;
+             break;
+ 
+         case STREAM_SET_PAUSE_STATE:
+@@ -151,21 +695,50 @@
+     return VLC_SUCCESS;
+ }
+ 
++static void Destroy(access_sys_t *sys)
++{
++    if (sys->has_timer)
++        vlc_timer_destroy(sys->timer);
++    if (sys->resource != NULL)
++        vlc_http_res_destroy(sys->resource);
++    if (sys->manager != NULL)
++        vlc_http_mgr_destroy(sys->manager);
++    if (sys->intr != NULL)
++        vlc_interrupt_destroy(sys->intr);
++    free(sys->content_type);
++    free(sys->url);
++    free(sys->origin);
++    free(sys->login_url);
++    free(sys->password);
++    free(sys->username);
++    free(sys->referer);
++    free(sys->ua);
++    free(sys);
++}
++
++static void SetLogin(access_sys_t *sys, const char *username,
++                     const char *password)
++{
++    vlc_http_res_set_login(sys->resource, username, password);
++
++    free(sys->username);
++    free(sys->password);
++    sys->username = (username != NULL) ? strdup(username) : NULL;
++    sys->password = (username != NULL)
++        ? strdup((password != NULL) ? password : "") : NULL;
++}
++
+ static int Open(vlc_object_t *obj)
+ {
+     stream_t *access = (stream_t *)obj;
+-    access_sys_t *sys = malloc(sizeof (*sys));
++    access_sys_t *sys = calloc(1, sizeof (*sys));
+     int ret = VLC_ENOMEM;
+ 
+     if (unlikely(sys == NULL))
+         return VLC_ENOMEM;
+ 
+-    sys->manager = NULL;
+-    sys->resource = NULL;
+-
+-    void *jar = NULL;
+     if (var_InheritBool(obj, "http-forward-cookies"))
+-        jar = var_InheritAddress(obj, "http-cookies");
++        sys->jar = var_InheritAddress(obj, "http-cookies");
+ 
+     struct vlc_credential crd;
+     struct vlc_url_t crd_url;
+@@ -174,32 +747,45 @@
+     vlc_UrlParse(&crd_url, access->psz_url);
+     vlc_credential_init(&crd, &crd_url);
+ 
+-    sys->manager = vlc_http_mgr_create(obj, jar);
++    sys->manager = vlc_http_mgr_create(obj, sys->jar);
+     if (sys->manager == NULL)
+         goto error;
+ 
+-    char *ua = var_InheritString(obj, "http-user-agent");
+-    char *referer = var_InheritString(obj, "http-referrer");
++    sys->ua = var_InheritString(obj, "http-user-agent");
++    sys->referer = var_InheritString(obj, "http-referrer");
+     bool live = var_InheritBool(obj, "http-continuous");
+ 
+-    sys->resource = (live ? vlc_http_live_create : vlc_http_file_create)(
+-        sys->manager, access->psz_url, ua, referer);
+-    free(referer);
+-    free(ua);
++    sys->size = UINT64_MAX;
++    sys->stall_timeout =
++        VLC_TICK_FROM_SEC(var_InheritInteger(obj, "http-stall-timeout"));
++    sys->recovery_timeout =
++        VLC_TICK_FROM_SEC(var_InheritInteger(obj, "http-recovery-timeout"));
+ 
++    if (!live)
++    {
++        vlc_mutex_init(&sys->lock);
++        sys->intr = vlc_interrupt_create();
++        if (sys->intr != NULL
++         && vlc_timer_create(&sys->timer, Watchdog, sys) == 0)
++            sys->has_timer = true;
++    }
++
++    sys->resource = (live ? vlc_http_live_create : vlc_http_file_create)(
++        sys->manager, access->psz_url, sys->ua, sys->referer);
+     if (sys->resource == NULL)
+         goto error;
+ 
+     ret = vlc_credential_get(&crd, obj, NULL, NULL, NULL, NULL);
+     if (ret == 0)
+-        vlc_http_res_set_login(sys->resource,
+-                               crd.psz_username, crd.psz_password);
++        SetLogin(sys, crd.psz_username, crd.psz_password);
+     else if (ret == -EINTR)
+         goto error;
+ 
+     ret = VLC_EGENERIC;
+ 
+-    int status = vlc_http_res_get_status(sys->resource);
++    /* The first response is awaited with the patience of a seek. */
++    const vlc_tick_t timeout = 3 * sys->stall_timeout;
++    int status = GuardedStatus(sys, timeout);
+ 
+     while (status == 401) /* authentication */
+     {
+@@ -215,9 +801,8 @@
+                                  "a password for realm %s."), crd.psz_realm) != 0)
+             break;
+ 
+-        vlc_http_res_set_login(sys->resource,
+-                               crd.psz_username, crd.psz_password);
+-        status = vlc_http_res_get_status(sys->resource);
++        SetLogin(sys, crd.psz_username, crd.psz_password);
++        status = GuardedStatus(sys, timeout);
+     }
+ 
+     if (status < 0)
+@@ -229,6 +814,14 @@
+     char *redir = vlc_http_res_get_redirect(sys->resource);
+     if (redir != NULL)
+     {
++        /* The core opens a new access on the target. Leave it the address
++         * this chain of redirections started from. */
++        if (status / 100 == 3 && var_Type(access, "http-origin") == 0)
++        {
++            var_Create(access, "http-origin", VLC_VAR_STRING);
++            var_SetString(access, "http-origin", access->psz_url);
++        }
++
+         access->psz_url = redir;
+         ret = VLC_ACCESS_REDIRECT;
+         goto error;
+@@ -254,6 +847,35 @@
+     }
+     else
+     {
++        uintmax_t size = vlc_http_file_get_size(sys->resource);
++
++        if (size < UINT64_MAX)
++            sys->size = size;
++        sys->can_seek = vlc_http_file_can_seek(sys->resource);
++        sys->content_type = vlc_http_file_get_type(sys->resource);
++        sys->url = strdup(access->psz_url);
++        if (sys->username != NULL)
++            sys->login_url = strdup(access->psz_url);
++
++        if (var_Type(access, "http-origin") != 0)
++        {
++            sys->origin = var_GetString(access, "http-origin");
++            if (sys->origin != NULL && !strcmp(sys->origin, access->psz_url))
++            {
++                free(sys->origin);
++                sys->origin = NULL;
++            }
++        }
++
++        if (unlikely(sys->url == NULL))
++        {
++            Destroy(sys);
++            return VLC_ENOMEM;
++        }
++
++        var_Create(access, "access-failed", VLC_VAR_BOOL);
++
++        sys->unread = true;
+         access->pf_block = FileRead;
+         access->pf_seek = FileSeek;
+         access->pf_control = FileControl;
+@@ -262,25 +884,18 @@
+     return VLC_SUCCESS;
+ 
+ error:
+-    if (sys->resource != NULL)
+-        vlc_http_res_destroy(sys->resource);
+-    if (sys->manager != NULL)
+-        vlc_http_mgr_destroy(sys->manager);
+     free(psz_realm);
+     vlc_credential_clean(&crd);
+     vlc_UrlClean(&crd_url);
+-    free(sys);
++    Destroy(sys);
+     return ret;
+ }
+ 
+ static void Close(vlc_object_t *obj)
+ {
+     stream_t *access = (stream_t *)obj;
+-    access_sys_t *sys = access->p_sys;
+ 
+-    vlc_http_res_destroy(sys->resource);
+-    vlc_http_mgr_destroy(sys->manager);
+-    free(sys);
++    Destroy(access->p_sys);
+ }
+ 
+ vlc_module_begin()
+@@ -296,6 +911,16 @@
+         change_volatile()
+     add_bool("http-forward-cookies", true, N_("Cookies forwarding"),
+              N_("Forward cookies across HTTP redirections."))
++    add_integer("http-stall-timeout", 10, N_("Stall timeout"),
++                N_("Seconds a transfer may stay silent before it is "
++                   "abandoned and resumed. 0 waits forever."))
++        change_integer_range(0, 3600)
++        change_safe()
++    add_integer("http-recovery-timeout", 40, N_("Recovery timeout"),
++                N_("Seconds a broken transfer is retried for, without "
++                   "receiving anything, before the stream fails."))
++        change_integer_range(0, 3600)
++        change_safe()
+     add_string("http-referrer", NULL, N_("Referrer"),
+                N_("Provide the referral URL, i.e. HTTP \"Referer\" (sic)."))
+         change_safe()
