@@ -102,24 +102,64 @@ for await outcome in player.terminalOutcomes {
 }
 ```
 
+### Network streams
+
+A progressive HTTP or HTTPS stream is kept alive by the engine before any
+of this reaches the app:
+
+- **A refused or failed request is retried.** A range request the server
+  refuses, a connection that drops, and a transfer that ends before the
+  size the server declared are re-established at the byte playback needs:
+  first at the address in use, then through the address the media was
+  opened with, following its redirections again. Providers that answer
+  with a redirection to a per-session address can revoke that address
+  while it is in use; the second step obtains a new one.
+- **A silent connection is abandoned.** A transfer that delivers nothing
+  for `http-stall-timeout` seconds (10 by default) is closed and resumed
+  the same way.
+- **Playback continues meanwhile.** What is already buffered keeps
+  playing. If the buffer runs out first, ``Player/playbackHealth`` reports
+  ``PlaybackHealthState/stalled(_:)`` until data arrives.
+
+Retries stop after `http-recovery-timeout` seconds (40 by default) without
+a single byte received. Whatever was received is still played; the session
+then ends in ``PlaybackTerminalCause/failure(_:)`` with
+``PlaybackFailureKind/source`` at the position playback reached, so an app
+can offer a retry from ``PlaybackFinalTimeline/time``. Both limits are
+libVLC options, per instance or per media:
+
+```swift
+media.addOption(":http-stall-timeout=6")
+media.addOption(":http-recovery-timeout=20")
+```
+
+A stream that cannot be resumed (the server does not support ranges, or
+it is a live channel with no declared size) is not retried: it fails with
+``PlaybackFailureKind/source`` once its connection breaks, or stays silent
+for three stall timeouts, and the media already received has played.
+Reopen it to rejoin.
+
+libVLC's `--http-reconnect` option belongs to a legacy HTTP module that
+this engine does not use for playback. It has no effect.
+
 ### What is not reported as a failure
 
 Two conditions end as ``PlaybackTerminalCause/naturalEnd`` because libVLC
 itself sees a clean end of stream:
 
-- **A connection dropped mid-stream.** When the server closes the
-  connection without an error and the transfer cannot be resumed, the
-  input simply runs out of data. Compare
-  ``PlaybackFinalTimeline/time`` with ``PlaybackFinalTimeline/duration``
-  before treating a natural end as "finished" for media whose duration is
-  known.
-- **A truncated file.** Playback ends naturally at the last readable
+- **A stream of unknown size whose server closes the connection.** With
+  no declared size, an orderly close is the only end marker there is, so a
+  live channel the server stops and one it finishes look the same. Treat a
+  natural end of a live stream as a reason to reopen it.
+- **A truncated local file.** Playback ends naturally at the last readable
   sample.
 
-A stream that stalls without closing never ends at all: ``Player/state``
-stays ``PlayerState/playing`` and ``Player/playbackHealth`` reports
-``PlaybackHealthState/stalled(_:)`` after
-``Player/playbackHealthStallThreshold`` (two seconds). See
+Streams that use another transport (RTSP, UDP, and the segment downloads
+of HLS and DASH, which have their own retry logic) are outside the
+recovery above. One that stalls without closing never ends:
+``Player/state`` stays ``PlayerState/playing`` and
+``Player/playbackHealth`` reports ``PlaybackHealthState/stalled(_:)``
+after ``Player/playbackHealthStallThreshold`` (two seconds). See
 <doc:PlaybackEssentials> for the health surface.
 
 ## Topics

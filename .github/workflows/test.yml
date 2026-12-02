@@ -138,6 +138,7 @@ jobs:
             --require-suite SwiftVLCTests.Integration.InexactSampleAspectPlaybackTests 1 \
             --require-suite SwiftVLCTests.Integration.MatroskaAspectRatioTests 1 \
             --require-suite SwiftVLCTests.Integration.VideoToolboxSeekPlaybackTests 1 \
+            --require-suite SwiftVLCTests.Integration.StreamingResilienceTests 5 \
             --contract scripts/ci/headless-test-contracts.json \
             --test-source-root Tests/SwiftVLCTests \
             --json-output .build/ci-results/native-accounting.json \

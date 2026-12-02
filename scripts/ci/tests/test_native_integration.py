@@ -16,6 +16,7 @@ class NativeIntegrationTests(unittest.TestCase):
     def test_changed_native_inputs_require_compilation(self):
         for path in ("Tests/SwiftVLCTests/Player/PausedSeekPlaybackTests.swift",
                      "Tests/SwiftVLCTests/Player/RemoteMP4SeekTests.swift",
+                     "Tests/SwiftVLCTests/Player/StreamingResilienceTests.swift",
                      "Tests/SwiftVLCTests/Fixtures/paused-seek.mp4",
                      "Sources/CLibVLC/shim.h", "scripts/patches/old.patch", "Package.swift",
                      "scripts/build-libvlc.sh", "scripts/validate-libvlc-extensions.sh",

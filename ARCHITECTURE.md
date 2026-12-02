@@ -861,6 +861,20 @@ The bundled engine attributes failures at the access, demux, decoder,
 renderer, and output boundaries; anything outside those authoritative paths is
 `.unknown` rather than a guess from timing or log scraping.
 
+A progressive HTTP stream is not allowed to turn a transport failure into an
+end. libVLC's HTTP access reports a refused range request, a dropped or silent
+connection and a short body the only way an access can: as the end of its
+stream. The patched engine re-establishes the transfer at the byte playback
+needs instead (patch 0077): first at the address in use, then through the
+address the media was opened with, because a provider that redirects to a
+per-session address can revoke it mid-play. It also bounds how long a
+connection may stay silent. When recovery cannot succeed within
+`http-recovery-timeout`, the access says it failed, and the input ends in
+`.failure(.source)` after playing what it had received (patch 0078). `.naturalEnd` therefore means the media was
+played to its end, which is what applications act on when they advance to the
+next item. Recovery lives in the engine, below the read-ahead buffer, so the
+`Player` holds no reconnect logic and its timeline never restarts.
+
 ---
 
 ## Testing Strategy
