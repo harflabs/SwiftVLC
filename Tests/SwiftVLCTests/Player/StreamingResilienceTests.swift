@@ -108,6 +108,37 @@ extension Integration {
     }
 
     @Test
+    func `a passing refusal is retried at the same address when the original address is down`() async throws {
+      let server = try StreamingPanelServer(data: fixture)
+      defer { server.stop() }
+      let player = try Player(instance: headlessInstance())
+      let outcomes = StreamingOutcomes(player)
+      do {
+        try await startPlayback(player, server)
+
+        // The seek and the first attempt to recover from it are refused,
+        // and nothing answers at the original address any more. The session
+        // address is healthy again right after.
+        server.takeOriginDown()
+        server.refuseSessionRequests(2)
+        try player.seek(to: .seconds(40), fast: false)
+
+        try #require(
+          await poll(every: .milliseconds(50), timeout: .seconds(15)) {
+            player.state == .playing && player.currentTime >= .seconds(41)
+              && player.currentTime < .seconds(55)
+          },
+          "Playback did not resume at the seek target: \(server.summary)"
+        )
+        #expect(server.redirects == 1)
+        #expect(outcomes.all.isEmpty)
+        #expect(server.misdirected == 0, "a request went to the wrong host: \(server.summary)")
+      } catch { outcomes.cancel(); await player.shutdown(); throw error }
+      outcomes.cancel()
+      await player.shutdown()
+    }
+
+    @Test
     func `a transfer that goes silent is resumed at the byte it stopped at`() async throws {
       let server = try StreamingPanelServer(data: fixture)
       defer { server.stop() }
@@ -268,6 +299,16 @@ final class StreamingPanelServer: Sendable {
   /// transfers continue.
   func revokeSessions() {
     state.mutex.withLock { $0.revokedThrough = $0.sessions }
+  }
+
+  /// Makes the address the player was given answer 503 from now on.
+  func takeOriginDown() {
+    state.mutex.withLock { $0.originDown = true }
+  }
+
+  /// Makes the session host answer its next requests with 503.
+  func refuseSessionRequests(_ count: Int) {
+    state.mutex.withLock { $0.passingRefusals = count }
   }
 
   /// Stops sending on the transfer in progress without closing it. Returns
@@ -432,10 +473,12 @@ final class StreamingPanelServer: Sendable {
 
     if path == "/movie.mp4" {
       guard host == .origin else { return answer(421, "Misdirected Request") }
-      let session = state.mutex.withLock { state -> Int in
+      let session = state.mutex.withLock { state -> Int? in
+        guard !state.originDown else { return nil }
         state.sessions += 1
         return state.sessions
       }
+      guard let session else { return answer(503, "Service Unavailable") }
       return answer(302, "Found", ["Location: http://127.0.0.1:\(sessionsPort)/session/\(session)/movie.mp4"])
     }
 
@@ -445,8 +488,12 @@ final class StreamingPanelServer: Sendable {
     }
     guard host == .sessions else { return answer(421, "Misdirected Request") }
 
-    enum Admission { case revoked, busy, admitted(Int) }
+    enum Admission { case revoked, busy, unavailable, admitted(Int) }
     let admission = state.mutex.withLock { state -> Admission in
+      if state.passingRefusals > 0 {
+        state.passingRefusals -= 1
+        return .unavailable
+      }
       if session <= state.revokedThrough {
         return .revoked
       }
@@ -458,6 +505,9 @@ final class StreamingPanelServer: Sendable {
       return .admitted(state.transferSerial)
     }
     guard case .admitted(let transfer) = admission else {
+      if case .unavailable = admission {
+        return answer(503, "Service Unavailable")
+      }
       return answer(509, "Bandwidth Limit Exceeded")
     }
     defer { state.mutex.withLock { _ = $0.transfers.removeValue(forKey: transfer) } }
@@ -559,6 +609,9 @@ final class StreamingPanelServer: Sendable {
     var connectionLimit: Int?
     var isStopped = false
     var failed = false
+    var originDown = false
+    /// Session requests still to be answered 503.
+    var passingRefusals = 0
     var clients: Set<Int32> = []
     var sessions = 0
     var revokedThrough = 0

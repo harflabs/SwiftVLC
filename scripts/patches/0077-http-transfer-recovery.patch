@@ -37,20 +37,24 @@
 # - On a refused range request, a failed or silent connection, or a body that
 #   ends before the declared size: closes the transfer and asks again for the
 #   offset it needs, where the transfer was and then through the first
-#   address, following its redirections. The first round is immediate; the
-#   delay between rounds then doubles from 250 ms to 4 s. An answer is
-#   accepted only if it is that range of a resource of the same size.
+#   address, following its redirections. Both are asked in every round: a
+#   refusal may be a passing error, and the first address may be the one that
+#   is down. The first round is immediate; the delay between rounds then
+#   doubles from 250 ms to 4 s. An answer is accepted only if it is that
+#   range of a resource of the same size.
 # - Makes each of those requests through a connection manager of its own. A
 #   manager keeps one connection and reuses it whatever the host of the next
 #   request, which is harmless only as long as every redirection gets a new
 #   access: here the request for the target of a redirection would be sent
 #   to the server that issued it.
 # - Gives up once http-recovery-timeout seconds (40 by default) passed
-#   without a single byte, or at once when the stream cannot be resumed (no
-#   range support, or no declared size and a transfer that failed rather
-#   than closed). It then sets "access-failed" on the access object. Patch
-#   0078 makes the input report that as a failure; by itself an access can
-#   only report an end.
+#   without a single byte. No request or read made meanwhile is given longer
+#   than what is left of that time (and never less than a second), so a
+#   server that accepts requests and stays silent cannot stretch it. It
+#   gives up at once when the stream cannot be resumed (no range support, or
+#   no declared size and a transfer that failed rather than closed). It then
+#   sets "access-failed" on the access object. Patch 0078 makes the input
+#   report that as a failure; by itself an access can only report an end.
 # - Closes the transfer in progress before a range request once such a
 #   request was refused and then accepted with the transfer closed: some
 #   servers allow one connection per account, and a seek opened the new
@@ -73,11 +77,11 @@
 # refused, dropped and silent transfers, single-connection servers, a dead
 # service, streams without ranges or without a size, natural ends), and
 # against the provider the report came from: with the session address
-# revoked mid-play, the transfer resumed through the first address 0.34 s
-# after the refused seek, where the unpatched engine froze and then ended.
+# revoked mid-play, the transfer resumed through the first address within
+# 0.4 s of the refused seek, where the unpatched engine froze and then ended.
 --- a/modules/access/http/access.c
 +++ b/modules/access/http/access.c
-@@ -32,37 +32,565 @@
+@@ -32,37 +32,581 @@
  
  #include <vlc_common.h>
  #include <vlc_access.h>
@@ -276,6 +280,25 @@
 + */
 +
 +/**
++ * Bounds the patience for a call by what is left of the recovery budget.
++ *
++ * While a transfer is being re-established, a server that accepts requests
++ * and then stays silent would otherwise be given a full stall timeout by
++ * every request, and the stream would fail long after http-recovery-timeout.
++ * A call is still given a second, so that the last attempt is a real one.
++ */
++static vlc_tick_t FileBound(const access_sys_t *sys, vlc_tick_t timeout)
++{
++    if (sys->trouble == 0 || timeout == 0)
++        return timeout;
++
++    vlc_tick_t left = sys->trouble + sys->recovery_timeout - vlc_tick_now();
++    if (left < VLC_TICK_FROM_SEC(1))
++        left = VLC_TICK_FROM_SEC(1);
++    return timeout < left ? timeout : left;
++}
++
++/**
 + * Tells whether a "range not satisfiable" answer places the end of the
 + * resource at or before an offset.
 + */
@@ -337,7 +360,7 @@
 +
 +        bool stalled, redirected = false;
 +
-+        if (GuardedSeek(sys, res, pos, timeout, &stalled))
++        if (GuardedSeek(sys, res, pos, FileBound(sys, timeout), &stalled))
 +            *status = -1;
 +        else
 +        {
@@ -413,7 +436,6 @@
 +static int FileRecover(stream_t *access, uint64_t pos, bool reopen)
 +{
 +    access_sys_t *sys = access->p_sys;
-+    bool answered = false; /* the current URL answered, but not with data */
 +
 +    if (sys->trouble == 0)
 +    {
@@ -442,6 +464,8 @@
 +                delay = left;
 +            if (vlc_msleep_i11e(delay) && vlc_killed())
 +                return -1;
++            if (delay == left)
++                break; /* the delay used up what was left */
 +        }
 +
 +        FileDisconnect(sys);
@@ -450,22 +474,17 @@
 +            sys->stall_timeout * (sys->retries < 2 ? sys->retries + 1 : 3);
 +
 +        sys->retries++;
-+        struct vlc_http_resource *res = NULL;
 +        struct vlc_http_mgr *mgr = NULL;
 +        char *url = NULL;
 +        int status = -1;
 +        bool rerouted = false;
 +
-+        if (!answered || sys->origin == NULL)
-+        {
-+            res = FileOpenAt(access, sys->url, pos, timeout, &mgr, &url,
-+                             &status);
-+            /* A refusal, an endless redirection, or something else than the
-+             * resource: the address that led here may know better. */
-+            if (res == NULL && status >= 200)
-+                answered = true;
-+        }
++        /* Where the transfer was, every round: a refusal may be a passing
++         * error, and the first address may be the one that is down. */
++        struct vlc_http_resource *res =
++            FileOpenAt(access, sys->url, pos, timeout, &mgr, &url, &status);
 +
++        /* Then the address that led there, which may know better. */
 +        if (res == NULL && sys->origin != NULL && !vlc_killed())
 +        {
 +            res = FileOpenAt(access, sys->origin, pos, timeout, &mgr, &url,
@@ -541,6 +560,7 @@
 +                             << (sys->stalls < 2 ? sys->stalls : 2);
 +        if ((sys->unread || !sys->can_seek) && timeout < 3 * sys->stall_timeout)
 +            timeout = 3 * sys->stall_timeout;
++        timeout = FileBound(sys, timeout);
 +
 +        bool stalled;
 +        block_t *block = GuardedRead(sys, timeout, &stalled);
@@ -607,8 +627,8 @@
 +    {
 +        bool stalled;
 +
-+        if (GuardedSeek(sys, sys->resource, pos, 3 * sys->stall_timeout,
-+                        &stalled) == 0
++        if (GuardedSeek(sys, sys->resource, pos,
++                        FileBound(sys, 3 * sys->stall_timeout), &stalled) == 0
 +         && (vlc_http_res_get_status(sys->resource) != 416
 +          || FileEndsBefore(sys, sys->resource, pos)))
 +        {
@@ -648,7 +668,7 @@
      return VLC_SUCCESS;
  }
  
-@@ -70,10 +598,12 @@
+@@ -70,10 +614,12 @@
  {
      access_sys_t *sys = access->p_sys;
  
@@ -662,7 +682,7 @@
              break;
  
          case STREAM_CAN_FASTSEEK:
-@@ -86,14 +616,11 @@
+@@ -86,14 +632,11 @@
              break;
  
          case STREAM_GET_SIZE:
@@ -679,7 +699,7 @@
  
          case STREAM_GET_PTS_DELAY:
              *va_arg(args, vlc_tick_t *) = VLC_TICK_FROM_MS(
-@@ -101,7 +628,8 @@
+@@ -101,7 +644,8 @@
              break;
  
          case STREAM_GET_CONTENT_TYPE:
@@ -689,7 +709,7 @@
              break;
  
          case STREAM_SET_PAUSE_STATE:
-@@ -151,21 +679,50 @@
+@@ -151,21 +695,50 @@
      return VLC_SUCCESS;
  }
  
@@ -746,7 +766,7 @@
  
      struct vlc_credential crd;
      struct vlc_url_t crd_url;
-@@ -174,32 +731,45 @@
+@@ -174,32 +747,45 @@
      vlc_UrlParse(&crd_url, access->psz_url);
      vlc_credential_init(&crd, &crd_url);
  
@@ -802,7 +822,7 @@
  
      while (status == 401) /* authentication */
      {
-@@ -215,9 +785,8 @@
+@@ -215,9 +801,8 @@
                                   "a password for realm %s."), crd.psz_realm) != 0)
              break;
  
@@ -814,7 +834,7 @@
      }
  
      if (status < 0)
-@@ -229,6 +798,14 @@
+@@ -229,6 +814,14 @@
      char *redir = vlc_http_res_get_redirect(sys->resource);
      if (redir != NULL)
      {
@@ -829,7 +849,7 @@
          access->psz_url = redir;
          ret = VLC_ACCESS_REDIRECT;
          goto error;
-@@ -254,6 +831,35 @@
+@@ -254,6 +847,35 @@
      }
      else
      {
@@ -865,7 +885,7 @@
          access->pf_block = FileRead;
          access->pf_seek = FileSeek;
          access->pf_control = FileControl;
-@@ -262,25 +868,18 @@
+@@ -262,25 +884,18 @@
      return VLC_SUCCESS;
  
  error:
@@ -893,7 +913,7 @@
  }
  
  vlc_module_begin()
-@@ -296,6 +895,16 @@
+@@ -296,6 +911,16 @@
          change_volatile()
      add_bool("http-forward-cookies", true, N_("Cookies forwarding"),
               N_("Forward cookies across HTTP redirections."))

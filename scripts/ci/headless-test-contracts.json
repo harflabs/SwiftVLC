@@ -12,7 +12,7 @@
     "The rate change regression requires native CoreAudio patch 0064 and a real audio output, which neither CI lane has. Only its exact identity and skip reason receive an allowance; it runs locally against a rebuilt engine.",
     "The 1.1.0 final review added thirteen real-playback regressions that need a window server, a real audio output, mDNS, or paced playback against real outputs: seeks without a video output, an A-B loop armed behind a seek, a pause undone during rebuffering, stop-then-play and list skips on one handle, load during playback (two), parsing media a player opened, a media switch keeping the instance video output, Bonjour discovery off the main thread, and recast deselection (three). They keep the canPlayMedia gate, so the uncontracted skip ceiling moves from 175 to 188 and the declared gate ceiling from 120 to 130; all of them run in the local suite, which is the gate for those scenarios.",
     "The terminal outcome, paused time and extended video output regressions require native patches 0065 through 0070, which the published engine lacks. The rebuilt-engine job requires their three headless suites through --require-suite. Three further scenarios need a window server or a real audio output, which neither CI lane has: only their exact identities and skip reasons receive an allowance, and they run locally against a rebuilt engine.",
-    "The streaming resilience regressions require native patches 0077 and 0078, which the published engine lacks. They are headless: a loopback HTTP server that redirects to a revocable session address drives the real engine. The rebuilt-engine job requires all five through --require-suite; only their exact identities and skip reason receive an allowance in the published-engine job."
+    "The streaming resilience regressions require native patches 0077 and 0078, which the published engine lacks. They are headless: a loopback HTTP server that redirects to a revocable session address drives the real engine. The rebuilt-engine job requires all six through --require-suite; only their exact identities and skip reason receive an allowance in the published-engine job."
   ],
   "maximum_uncontracted_reported_skips": 188,
   "maximum_declared_playback_gates": 130,
@@ -224,6 +224,12 @@
     {
       "classname": "SwiftVLCTests.Integration.StreamingResilienceTests",
       "name": "`a seek after the session address was revoked resumes through the original address`()",
+      "skip_reason": "Requires the engine with patches 0077 and 0078",
+      "reason": "requires native patches 0077 and 0078; mandatory in the native job."
+    },
+    {
+      "classname": "SwiftVLCTests.Integration.StreamingResilienceTests",
+      "name": "`a passing refusal is retried at the same address when the original address is down`()",
       "skip_reason": "Requires the engine with patches 0077 and 0078",
       "reason": "requires native patches 0077 and 0078; mandatory in the native job."
     },

@@ -113,8 +113,14 @@ CHECKS = (
     ('modules/access/http/access.c', '0077 a silent call is interrupted at its deadline',
      r'else if \(vlc_tick_now\(\) >= sys->deadline\)\s*\{\s*sys->expired = true;\s*sys->armed = false;\s*'
      r'vlc_interrupt_kill\(sys->intr\);'),
-    ('modules/access/http/access.c', '0077 a body read is bounded by the stall timeout',
+    ('modules/access/http/access.c', '0077 a body read is bounded by the stall timeout and the recovery budget',
+     r'timeout = FileBound\(sys, timeout\);\s*bool stalled;\s*'
      r'block_t \*block = GuardedRead\(sys, timeout, &stalled\);'),
+    ('modules/access/http/access.c', '0077 a recovery request never outlasts the recovery budget',
+     r'if \(GuardedSeek\(sys, res, pos, FileBound\(sys, timeout\), &stalled\)\)'),
+    ('modules/access/http/access.c', '0077 the address in use is asked again in every round',
+     r'bool rerouted = false;\s*struct vlc_http_resource \*res =\s*'
+     r'FileOpenAt\(access, sys->url, pos, timeout, &mgr, &url, &status\);'),
     ('modules/access/http/access.c', '0077 every request target gets its own connection manager',
      r'struct vlc_http_mgr \*mgr = vlc_http_mgr_create\(VLC_OBJECT\(access\),\s*sys->jar\);\s*'
      r'if \(unlikely\(mgr == NULL\)\)\s*break;\s*'
