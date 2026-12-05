@@ -5174,6 +5174,12 @@ git -C "$release_flow_repo" add .
 git -C "$release_flow_repo" commit -qm "release fixture"
 release_flow_source_commit=$(git -C "$release_flow_repo" rev-parse HEAD)
 git clone -q --bare "$release_flow_repo" "$release_flow_origin"
+# A release candidate of the same base version shares the stable tag's prefix.
+# Its temporary tag, when one survives, belongs to that version: the whole
+# stable flow below must neither adopt it as its own candidate nor remove it.
+release_flow_foreign_candidate_tag="swiftvlc-candidate-v1.1.0-rc.2-$release_flow_source_commit"
+git --git-dir="$release_flow_origin" tag \
+  "$release_flow_foreign_candidate_tag" "$release_flow_source_commit"
 git -C "$release_flow_repo" remote add origin "$release_flow_origin"
 git -C "$release_flow_repo" fetch -q origin main
 
@@ -5997,6 +6003,10 @@ release_flow_pushes_before=$(wc -l < "$release_flow_git_log" | tr -d ' ')
 [[ $(wc -l < "$release_flow_git_log" | tr -d ' ') == \
   "$release_flow_pushes_before" ]] || \
   fail "completed finalize repeated a candidate or cleanup ref write"
+[[ $(git --git-dir="$release_flow_origin" \
+  rev-parse "refs/tags/$release_flow_foreign_candidate_tag") == \
+  "$release_flow_source_commit" ]] || \
+  fail "the stable flow moved or removed a pre-release's candidate tag"
 cd "$ROOT_DIR"
 bash -n \
   scripts/build-libvlc.sh \
