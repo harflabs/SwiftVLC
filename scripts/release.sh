@@ -1818,9 +1818,13 @@ PY
   done
 }
 
-load_release_pr() {
-  local metadata="$WORK_DIR/release-pr-list.json"
-  local values
+# GitHub keeps a closed pull request forever and refuses to reopen one whose
+# branch was deleted and recreated. A closed, unmerged pull request for some
+# other head commit is therefore an abandoned staging and is left out. One for
+# the staged commit itself still counts, so closing the live release pull
+# request remains a hard stop rather than a reason to open another.
+list_release_prs() {
+  local output=$1
 
   gh pr list \
     --repo "$REPO" \
@@ -1829,7 +1833,34 @@ load_release_pr() {
     --head "$RELEASE_BRANCH" \
     --limit 100 \
     --json number,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,baseRefOid,mergedAt,mergeCommit,url \
-    > "$metadata"
+    > "$output.all"
+  python3 - "$output.all" "$STAGED_COMMIT" > "$output" <<'PY'
+import json
+import sys
+
+pulls = json.load(open(sys.argv[1]))
+if not isinstance(pulls, list):
+    sys.exit("Error: release pull-request response is not a list")
+json.dump(
+    [
+        pull
+        for pull in pulls
+        if not (
+            isinstance(pull, dict)
+            and pull.get("state") == "CLOSED"
+            and pull.get("headRefOid") != sys.argv[2]
+        )
+    ],
+    sys.stdout,
+)
+PY
+}
+
+load_release_pr() {
+  local metadata="$WORK_DIR/release-pr-list.json"
+  local values
+
+  list_release_prs "$metadata"
   values=$(python3 - \
     "$metadata" "$RELEASE_BRANCH" "$STAGED_COMMIT" "$RELEASE_PARENT" <<'PY'
 import json
@@ -2241,8 +2272,10 @@ if [[ "$FINAL_RELEASE_PRESENT" != true ]]; then
     verify_remote_ref "refs/tags/$TAG" "$STAGED_COMMIT"
   fi
 
-  RELEASE_PR_COUNT=$(gh pr list --repo "$REPO" --state all \
-    --base main --head "$RELEASE_BRANCH" --limit 100 --json number --jq length)
+  list_release_prs "$WORK_DIR/release-pr-count.json"
+  RELEASE_PR_COUNT=$(python3 -c \
+    'import json, sys; print(len(json.load(open(sys.argv[1]))))' \
+    "$WORK_DIR/release-pr-count.json")
   if [[ "$RELEASE_PR_COUNT" == "0" ]]; then
     echo "Opening protected-main release pull request..."
     gh pr create \
