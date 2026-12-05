@@ -4986,11 +4986,38 @@ if [ "${1:-}" = pr ] && [ "${2:-}" = create ]; then
   exit 0
 fi
 
+# Every listing also carries pull request 16: an earlier staging of the same
+# version that was closed unmerged at another head commit. GitHub never forgets
+# one, so the whole flow must work with it present.
 if [ "${1:-}" = pr ] && [ "${2:-}" = list ]; then
   if [ ! -e "$pr_state" ]; then
     case " $* " in
       *" --jq length "*) printf '0\n' ;;
-      *) printf '[]\n' ;;
+      *)
+        python3 - <<'PY'
+import json
+
+print(
+    json.dumps(
+        [
+            {
+                "number": 16,
+                "state": "CLOSED",
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRefName": "release-candidates/v1.1.0",
+                "headRefOid": "f" * 40,
+                "baseRefName": "main",
+                "baseRefOid": "e" * 40,
+                "mergedAt": None,
+                "mergeCommit": None,
+                "url": "https://github.com/harflabs/SwiftVLC/pull/16",
+            },
+        ]
+    )
+)
+PY
+        ;;
     esac
     exit 0
   fi
@@ -5001,15 +5028,31 @@ if [ "${1:-}" = pr ] && [ "${2:-}" = list ]; then
     *)
       python3 - "$pr_state" "$pr_base" "$pr_head" "$pr_merge" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
 state_path, base_path, head_path, merge_path = map(Path, sys.argv[1:])
 state = state_path.read_text().strip()
+if os.environ.get("SWIFTVLC_RELEASE_TEST_PR_CLOSED") and state == "open":
+    state = "closed"
 merge = merge_path.read_text().strip() if merge_path.exists() else ""
 print(
     json.dumps(
         [
+            {
+                "number": 16,
+                "state": "CLOSED",
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRefName": "release-candidates/v1.1.0",
+                "headRefOid": "f" * 40,
+                "baseRefName": "main",
+                "baseRefOid": "e" * 40,
+                "mergedAt": None,
+                "mergeCommit": None,
+                "url": "https://github.com/harflabs/SwiftVLC/pull/16",
+            },
             {
                 "number": 17,
                 "state": state.upper(),
@@ -5728,6 +5771,25 @@ for release_flow_pr_state in \
   [[ $(tr -d '\n' < "$release_flow_gh_state") == draft ]] || \
     fail "finalize published after $release_flow_pr_state protected-PR checks"
 done
+
+# Only an abandoned staging is ignored. A closed pull request whose head is
+# the staged commit is the live release pull request, and finalize must stop.
+if (
+  cd "$release_flow_finalize_repo"
+  env "${release_flow_common_env[@]}" \
+    SWIFTVLC_RELEASE_TEST_RUN_STATE=success \
+    SWIFTVLC_RELEASE_TEST_PR_CLOSED=1 \
+    ./scripts/release.sh 1.1.0 \
+      --candidate "$release_flow_candidate" --finalize \
+      > "$release_flow_root/finalize-pr-closed.log" 2>&1
+); then
+  fail "finalize accepted a closed release pull request"
+fi
+grep -q "unsupported state 'CLOSED'" \
+  "$release_flow_root/finalize-pr-closed.log" || \
+  fail "a closed release pull request did not produce its diagnostic"
+[[ $(tr -d '\n' < "$release_flow_gh_state") == draft ]] || \
+  fail "finalize published after the release pull request was closed"
 
 if (
   cd "$release_flow_finalize_repo"
