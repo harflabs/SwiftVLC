@@ -2041,9 +2041,24 @@ echo ""
 REMOTE_MAIN_COMMIT=$(remote_ref_sha refs/heads/main)
 REMOTE_FINAL_TAG_COMMIT=$(remote_ref_sha "refs/tags/$TAG")
 REMOTE_RELEASE_BRANCH_COMMIT=$(remote_ref_sha "refs/heads/$RELEASE_BRANCH")
+# A stable tag is a prefix of its own pre-releases (v1.1.0 of v1.1.0-rc.2), so
+# this pattern also returns their temporary tags. One whose remainder is
+# "<rest of a longer version>-<40-hex commit>" belongs to that version and is
+# neither adopted nor removed here. Anything else that matches, including a
+# malformed name, stays in the list and fails closed below.
 CANDIDATE_ROWS=$(git ls-remote --tags origin \
   "refs/tags/swiftvlc-candidate-${TAG}-*" \
-  | awk '$2 !~ /\^\{\}$/')
+  | awk -v prefix="refs/tags/swiftvlc-candidate-${TAG}-" '
+      $2 ~ /\^\{\}$/ { next }
+      {
+        remainder = substr($2, length(prefix) + 1)
+        parts = split(remainder, piece, "-")
+        if (parts > 1 && length(piece[parts]) == 40 \
+            && piece[parts] ~ /^[0-9a-f]+$/) {
+          next
+        }
+        print
+      }')
 CANDIDATE_ROW_COUNT=$(printf '%s\n' "$CANDIDATE_ROWS" \
   | awk 'NF { count += 1 } END { print count + 0 }')
 if [[ "$CANDIDATE_ROW_COUNT" -gt 1 ]]; then
