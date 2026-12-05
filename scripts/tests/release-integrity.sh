@@ -4358,6 +4358,23 @@ cp "$SCRIPT_DIR/release-artifact-info.py" \
 cp "$ROOT_DIR/Package.swift" "$release_flow_repo/Package.swift"
 cp "$ROOT_DIR/Showcase/SwiftVLCShowcase.xcodeproj/project.pbxproj" \
   "$release_flow_repo/Showcase/SwiftVLCShowcase.xcodeproj/project.pbxproj"
+# The flow below always stages 1.1.0, and a release commit must rewrite both
+# generated files. On the real 1.1.0 release commit the copied project already
+# requires 1.1.0, which would leave Package.swift as the only change. Start the
+# fixture from another version so it does not depend on this checkout's state.
+python3 - "$release_flow_repo/Showcase/SwiftVLCShowcase.xcodeproj/project.pbxproj" <<'PYFIXTURE'
+import re
+import sys
+from pathlib import Path
+
+project = Path(sys.argv[1])
+text, count = re.subn(
+    r"(?m)^(\s*version = )[^;]*;$", r"\g<1>1.1.0-beta.1;", project.read_text()
+)
+if count != 1:
+    raise SystemExit(f"expected one Showcase package version, found {count}")
+project.write_text(text)
+PYFIXTURE
 printf 'Vendor/\n' > "$release_flow_repo/.gitignore"
 printf '{"fixture":true}\n' > \
   "$release_flow_repo/scripts/qualification/matrix.json"
@@ -5431,7 +5448,10 @@ grep -q 'Qualify the prepared candidate before publishing stable' \
     ./scripts/release.sh 1.1.0 --candidate "$release_flow_candidate" \
       --waive-device-qualification \
       > "$release_flow_root/waiver-staged.log" 2>&1
-) || fail "the owner's waiver did not stage a stable candidate"
+) || {
+  tail -40 "$release_flow_root/waiver-staged.log" >&2
+  fail "the owner's waiver did not stage a stable candidate"
+}
 grep -q 'publishing a STABLE release WITHOUT device qualification' \
   "$release_flow_root/waiver-staged.log" || \
   fail "waived staging did not warn that no device evidence exists"
