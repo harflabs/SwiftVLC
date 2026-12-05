@@ -15,6 +15,7 @@
 #   ./scripts/release.sh 0.1.0 --prepare /path/to/new --reuse-native /path/to/old-candidate-or-build
 #   ./scripts/release.sh 0.1.0 --candidate /path/to/candidate
 #   ./scripts/release.sh 0.1.0 --candidate /path/to/candidate --finalize
+#   ./scripts/release.sh 0.1.0 --candidate /path/to/candidate --waive-device-qualification [--finalize]
 #   ./scripts/release.sh 0.1.0 --dry-run          # strip/zip/checksum only, no push
 #
 set -euo pipefail
@@ -58,6 +59,7 @@ EXPECTED_SLICES=(
 VERSION=""
 DRY_RUN=false
 UNQUALIFIED=false
+QUALIFICATION_WAIVED=false
 PREPARE_DIR=""
 CANDIDATE_DIR=""
 CANDIDATE_SOURCE_COMMIT=""
@@ -79,6 +81,9 @@ while [[ $# -gt 0 ]]; do
       shift ;;
     --unqualified)
       UNQUALIFIED=true
+      shift ;;
+    --waive-device-qualification)
+      QUALIFICATION_WAIVED=true
       shift ;;
     --prepare)
       [[ $# -ge 2 ]] || { echo "Error: --prepare requires a directory." >&2; exit 2; }
@@ -129,6 +134,9 @@ FEATURE_MANIFEST="$SCRIPT_DIR/qualification/feature-manifest-v1.json"
 # SwiftPM classifies versions from git tags, not GitHub's pre-release flag.
 # Parse the version before touching an artifact so a caller cannot use
 # `--unqualified` to publish a stable-looking tag without device qualification.
+# The only way to publish a stable tag without that evidence is the owner's
+# explicit `--waive-device-qualification`, which every phase must repeat and
+# which the published release states.
 if ! RELEASE_KIND=$(python3 "$SCRIPT_DIR/release-version-policy.py" \
   "$VERSION" --field kind); then
   exit 2
@@ -137,6 +145,11 @@ if [[ "$RELEASE_KIND" == "prerelease" ]]; then
   # Pre-release routing is version-derived. The flag remains accepted for
   # backwards compatibility, but beta/alpha/RC versions do not require it.
   UNQUALIFIED=true
+  if [[ "$QUALIFICATION_WAIVED" == true ]]; then
+    echo "Error: --waive-device-qualification is only valid for a stable version." >&2
+    echo "  A pre-release is never device-qualified and needs no waiver." >&2
+    exit 2
+  fi
 elif [[ "$UNQUALIFIED" == true ]]; then
   echo "Error: --unqualified is only valid for a SemVer pre-release." >&2
   echo "  Use a version such as 1.1.0-beta.1; stable tags require qualification." >&2
@@ -1291,6 +1304,11 @@ elif [[ "$UNQUALIFIED" == true ]]; then
   echo "  and the device/feature gates in scripts/qualification remain owed."
 elif [[ "$DRY_RUN" == true ]]; then
   echo "Dry run only; no device qualification is claimed."
+elif [[ "$QUALIFICATION_WAIVED" == true ]]; then
+  echo "WARNING: publishing a STABLE release WITHOUT device qualification."
+  echo "  The owner waived the physical-device matrix and feature policy in"
+  echo "  scripts/qualification. The release states this and claims no device"
+  echo "  evidence; repeat --waive-device-qualification in every phase."
 else
   if ! SWIFTVLC_CANDIDATE_SOURCE_COMMIT="$CANDIDATE_SOURCE_COMMIT" \
     SWIFTVLC_CANDIDATE_SOURCE_DIGEST="$CANDIDATE_SOURCE_DIGEST" \
@@ -1351,6 +1369,11 @@ QUALIFICATION_NOTE=""
 if [[ "$UNQUALIFIED" == true ]]; then
   RELEASE_FLAGS+=(--prerelease)
   QUALIFICATION_NOTE=$'\n> **Not release-qualified.** The physical-device matrix and required feature policy in `scripts/qualification` have not both been satisfied for this artifact. Published as a pre-release for that reason.\n'
+elif [[ "$QUALIFICATION_WAIVED" == true ]]; then
+  # The waiver is part of the release body, which every later phase compares
+  # byte for byte: a draft staged with the waiver cannot be finalized as a
+  # qualified release, nor the reverse.
+  QUALIFICATION_NOTE=$'\n> **Published without device qualification.** The physical-device matrix and required feature policy in `scripts/qualification` were not run for this artifact. The repository owner waived that gate for this release, and no device evidence is claimed.\n'
 fi
 CANDIDATE_RELEASE_TITLE="SwiftVLC $TAG candidate"
 CANDIDATE_RELEASE_NOTES=""
