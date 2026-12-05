@@ -4496,6 +4496,10 @@ cat > "$release_flow_repo/scripts/check-qualification.sh" <<'SH'
 #!/bin/sh
 set -eu
 
+if [ -n "${SWIFTVLC_RELEASE_TEST_QUALIFICATION_MISSING:-}" ]; then
+  echo "Error: no device qualification record for $1." >&2
+  exit 1
+fi
 case "$2" in
   */swiftvlc-release.*/release-assets/libvlc.xcframework) ;;
   *)
@@ -5376,6 +5380,83 @@ fi
 [[ -z $(git --git-dir="$release_flow_origin" tag -l 'v1.1.0') ]] || \
   fail "immutable-release preflight exposed the final SemVer tag"
 
+# A stable release without device evidence exists only through the owner's
+# explicit waiver, and the release says so. Exercise it against an isolated
+# origin and GitHub state so the qualified flow below starts untouched.
+waiver_repo="$release_flow_root/waiver-repository"
+waiver_origin="$release_flow_root/waiver-origin.git"
+waiver_capture="$release_flow_root/waiver-captured-upload"
+waiver_gh_state="$release_flow_root/waiver-github-release.state"
+waiver_git_log="$release_flow_root/waiver-git-pushes.log"
+git clone -q "$release_flow_repo" "$waiver_repo"
+git clone -q --bare "$release_flow_origin" "$waiver_origin"
+git -C "$waiver_repo" remote set-url origin "$waiver_origin"
+git -C "$waiver_repo" config user.name "SwiftVLC Release Test"
+git -C "$waiver_repo" config user.email "swiftvlc-release-test@example.invalid"
+waiver_env=(
+  "PATH=$release_flow_fake_bin:$PATH"
+  "TMPDIR=$release_flow_tmp"
+  "SWIFTVLC_RELEASE_TEST_EXPECTED_REVISION=$release_flow_source_commit"
+  "SWIFTVLC_RELEASE_TEST_CAPTURE=$waiver_capture"
+  "SWIFTVLC_RELEASE_TEST_GH_STATE=$waiver_gh_state"
+  "SWIFTVLC_RELEASE_TEST_GIT_LOG=$waiver_git_log"
+  "SWIFTVLC_RELEASE_TEST_ORIGIN=$waiver_origin"
+)
+if (
+  cd "$waiver_repo"
+  env "${waiver_env[@]}" \
+    SWIFTVLC_RELEASE_TEST_QUALIFICATION_MISSING=1 \
+    ./scripts/release.sh 1.1.0 --candidate "$release_flow_candidate" \
+      > "$release_flow_root/waiver-refused.log" 2>&1
+); then
+  fail "stable staging proceeded without a qualification record or a waiver"
+fi
+grep -q 'Qualify the prepared candidate before publishing stable' \
+  "$release_flow_root/waiver-refused.log" || \
+  fail "missing qualification did not produce the stable-gate diagnostic"
+[[ ! -e "$waiver_gh_state" ]] || \
+  fail "refused stable staging mutated GitHub release state"
+[[ ! -s "$waiver_git_log" ]] || \
+  fail "refused stable staging pushed a ref"
+(
+  cd "$waiver_repo"
+  env "${waiver_env[@]}" \
+    SWIFTVLC_RELEASE_TEST_QUALIFICATION_MISSING=1 \
+    ./scripts/release.sh 1.1.0 --candidate "$release_flow_candidate" \
+      --waive-device-qualification \
+      > "$release_flow_root/waiver-staged.log" 2>&1
+) || fail "the owner's waiver did not stage a stable candidate"
+grep -q 'publishing a STABLE release WITHOUT device qualification' \
+  "$release_flow_root/waiver-staged.log" || \
+  fail "waived staging did not warn that no device evidence exists"
+grep -q 'Published without device qualification' \
+  "$waiver_capture/release.notes" || \
+  fail "waived release body does not state the missing device qualification"
+if grep -q 'Not release-qualified' "$waiver_capture/release.notes"; then
+  fail "waived stable release was described as a pre-release"
+fi
+[[ $(tr -d '\n' < "$waiver_gh_state") == draft ]] || \
+  fail "waived staging published instead of retaining a draft"
+grep -q 'No final SemVer tag exists' "$release_flow_root/waiver-staged.log" || \
+  fail "waived staging did not report its safe CI pause"
+[[ -z $(git --git-dir="$waiver_origin" tag -l 'v1.1.0') ]] || \
+  fail "waived staging exposed the final SemVer tag before CI"
+# The waiver is bound into the draft: resuming as an ordinary qualified
+# release, even with a passing record, must not silently drop the statement.
+if (
+  cd "$waiver_repo"
+  env "${waiver_env[@]}" \
+    ./scripts/release.sh 1.1.0 --candidate "$release_flow_candidate" \
+      > "$release_flow_root/waiver-dropped.log" 2>&1
+); then
+  fail "a waived draft was resumed as a qualified release"
+fi
+grep -q 'candidate release notes drifted' \
+  "$release_flow_root/waiver-dropped.log" || \
+  fail "dropping the waiver did not fail on the recorded release statement"
+[[ $(tr -d '\n' < "$waiver_gh_state") == draft ]] || \
+  fail "dropping the waiver changed release visibility"
+
 for release_flow_ruleset_drift in \
   disabled \
   bypass \
@@ -5962,5 +6043,13 @@ fi
 if ./scripts/release.sh 1.1.0 --unqualified >/dev/null 2>&1; then
   fail "stable release bypassed qualification through --unqualified"
 fi
+if ./scripts/release.sh 1.1.0 --waive-device-qualification >/dev/null 2>&1; then
+  fail "a waived stable release was accepted without a prepared candidate"
+fi
+waiver_policy_output=$(./scripts/release.sh 1.1.0-rc.1 \
+  --waive-device-qualification 2>&1) && \
+  fail "a pre-release accepted the stable-only qualification waiver"
+[[ "$waiver_policy_output" == *"only valid for a stable version"* ]] || \
+  fail "pre-release waiver rejection did not explain itself"
 
 echo "Release-integrity tests passed."

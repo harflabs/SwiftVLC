@@ -434,7 +434,8 @@ and per-platform build directories survive repeated runs.
 ## Releasing
 
 Releases advance `main`, but a stable release can only consume an
-immutable, previously prepared and device-qualified candidate. The 1.1.0
+immutable, previously prepared candidate, and that candidate must be
+device-qualified unless the owner explicitly waives the gate. The 1.1.0
 line requires native extension v12 together with the v8 Apple
 audio-session lease refinement, so a candidate must be built from the
 current patch manifest.
@@ -462,6 +463,14 @@ pre-release component (`1.1.0-beta.1`) is always marked unqualified and
 published as a GitHub pre-release. A stable version cannot use
 `--unqualified`; it must consume a prepared candidate and pass the complete
 device and feature gates.
+
+The one exception is `--waive-device-qualification`, the owner's explicit
+decision to publish a stable version without device evidence. It must be
+repeated in the `--candidate` and `--finalize` phases, it skips only
+`check-qualification.sh` (reproducibility, provenance, exact-commit CI and
+the protected release PR all still apply), and the published release states
+that it was not device-qualified. A draft staged with the waiver cannot be
+finalized without it, nor the reverse. v1.1.0 was published this way.
 
 In outline: `--prepare` verifies the eight slices, strips and zips once, and
 records the tree, zip, both provenance records, the reproducibility proof and

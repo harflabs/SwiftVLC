@@ -7,6 +7,12 @@ rather than the engine under test. The physical-device matrix and versioned
 feature policy therefore form the acceptance gate, and `release.sh` refuses to
 publish a stable artifact unless both are complete.
 
+The owner can waive this gate for one release with
+`release.sh --waive-device-qualification`. A waived release is stable in
+SemVer terms only: its release notes state that it was not device-qualified,
+and nothing in this directory may describe it as qualified. v1.1.0 was
+published under that waiver, so every row of the matrix is still owed for it.
+
 ## Running the matrix
 
 For day-to-day and release-candidate use, start with the profile runner. It

@@ -977,7 +977,10 @@ evidence. A complete current-iPhone `release` row takes roughly 8.5 hours,
 because XCTest runs device UI cases serially and isolates many of them with a
 fresh app launch. Reports from all required hardware/OS rows are assembled
 into the versioned qualification record, and stable publication stays blocked
-until `check-qualification.sh` accepts that record.
+until `check-qualification.sh` accepts that record. The owner can waive that
+one gate with `release.sh --waive-device-qualification`; the release body then
+states that no device evidence exists, and every other release invariant still
+applies. v1.1.0 was published under that waiver.
 
 ---
 
@@ -1005,7 +1008,7 @@ contributor meets first:
 | `scripts/qualification/qualify.sh` | Profile runner (`smoke`, `full`, `release`): resolves and pins one connected device, invokes the candidate-bound runner, and writes machine-readable, Markdown, and HTML feature checklists. |
 | `scripts/qualification/run-device-tests.sh` | Lower-level candidate-bound device runner used by the launcher. Supports exact prebuilt products and focused diagnostic lanes. |
 | `scripts/qualification/assemble-record.py` | Combines eligible reports from separate devices into the versioned qualification record, rejecting stale, duplicate, exploratory, or identity-mismatched evidence. |
-| `scripts/check-qualification.sh` | Fail-closed stable-release gate. Recomputes candidate identities and requires every matrix row and scenario-specific evidence field to pass. |
+| `scripts/check-qualification.sh` | Fail-closed stable-release gate. Recomputes candidate identities and requires every matrix row and scenario-specific evidence field to pass. `release.sh` skips it only under the owner's recorded `--waive-device-qualification`. |
 | `scripts/ci-use-released-xcframework.sh` | CI-only. Rewrites `Package.swift`'s libvlc `binaryTarget` to the url+checksum of the latest release tag, so tests resolve the same binary a downstream consumer would. |
 | `scripts/ci-run-with-timeouts.py` | CI-only. Wraps a command with wall-clock and idle timeouts; SIGKILLs the process group if either fires. |
 
